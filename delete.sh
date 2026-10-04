@@ -17,7 +17,24 @@ RED="\033[31m"
 CYAN="\033[36m"
 RESET="\033[0m"
 
-# Configuration file discovery
+# ==============================================================================
+# USER CONFIGURATION
+# Set these two paths and everything else derives from them automatically.
+# On NAS devices (UGREEN, Synology, QNAP, etc.) the real filesystem path often
+# differs from $HOME — use the full volume path, not a symlink.
+# Example: /volume1/home/mariofishy  NOT  /home/mariofishy
+# ==============================================================================
+JELLYFIN_BASE="/volume1/home/mariofishy/Jellyfin"   # Root Jellyfin data folder (downloads, config, cache)
+MEDIA_BASE="/volume1/home/mariofishy/media"          # Root of your Jellyfin media library
+
+# Derived from the above — only change these if your layout is non-standard
+DOWNLOADS_DIR="${DOWNLOADS_DIR:-$JELLYFIN_BASE/downloads}"
+MEDIA_DIR="${MEDIA_DIR:-$MEDIA_BASE}"
+SHOWS_DIR="${SHOWS_DIR:-$MEDIA_BASE/Shows}"
+MOVIES_DIR="${MOVIES_DIR:-$MEDIA_BASE/Movies}"
+# ==============================================================================
+
+# Load additional settings (API key, remote name) from config file if present
 CONFIG_FILE="${JELLYFIN_SORT_CONFIG:-}"
 if [ -z "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ]; then
     if [ -f "/etc/jellyfin-reel-sort.conf" ]; then
@@ -32,13 +49,9 @@ if [ -z "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ]; then
         done
     fi
 fi
-
 if [ -f "$CONFIG_FILE" ]; then
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
-    CONFIG_OWNER_HOME="$(dirname "$(dirname "$CONFIG_FILE")")"
-else
-    CONFIG_OWNER_HOME="$HOME"
 fi
 
 SOURCE_FILE="${BASH_SOURCE[0]}"
@@ -49,35 +62,6 @@ while [ -L "$SOURCE_FILE" ]; do
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE_FILE")" && pwd)"
 
-# Automatically ensure CLI helper scripts in ~/.local/bin/ are symlinked to this repository
-auto_symlink_scripts() {
-    local bin_dir="$CONFIG_OWNER_HOME/.local/bin"
-    [ "$SCRIPT_DIR" = "$bin_dir" ] && return 0
-    mkdir -p "$bin_dir" 2>/dev/null || return 0
-
-    local scripts=("putsync.sh" "get_movie.sh" "sorter.py" "delete.sh" "initial-import.sh" "jellyfin-docker-setup.sh")
-    for s in "${scripts[@]}"; do
-        local src="$SCRIPT_DIR/$s"
-        local dst="$bin_dir/$s"
-        if [ -f "$src" ]; then
-            if [ ! -L "$dst" ] || [ "$(readlink -f "$dst" 2>/dev/null)" != "$src" ]; then
-                ln -sf "$src" "$dst" 2>/dev/null || true
-            fi
-        fi
-    done
-
-    # Convenience aliases
-    [ -f "$SCRIPT_DIR/get_movie.sh" ] && ln -sf "$SCRIPT_DIR/get_movie.sh" "$bin_dir/get_media.sh" 2>/dev/null || true
-    [ -f "$SCRIPT_DIR/initial-import.sh" ] && ln -sf "$SCRIPT_DIR/initial-import.sh" "$bin_dir/import_media.sh" 2>/dev/null || true
-    [ -f "$SCRIPT_DIR/jellyfin-docker-setup.sh" ] && ln -sf "$SCRIPT_DIR/jellyfin-docker-setup.sh" "$bin_dir/docker-reinstall.sh" 2>/dev/null || true
-}
-auto_symlink_scripts
-
-# Path fallbacks
-MEDIA_DIR="${MEDIA_DIR:-$HOME/Jellyfin/media/}"
-SHOWS_DIR="${SHOWS_DIR:-${MEDIA_DIR%/}/Shows}"
-MOVIES_DIR="${MOVIES_DIR:-${MEDIA_DIR%/}/Movies}"
-DOWNLOADS_DIR="${DOWNLOADS_DIR:-$HOME/Jellyfin/downloads/}"
 REMOTE_NAME="${REMOTE_NAME:-put.io}"
 
 # Optional Jellyfin URL / API key
