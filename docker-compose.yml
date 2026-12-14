@@ -34,7 +34,7 @@
 #   Verify:         ls -la /dev/dri/
 #
 # Find your user's UID/GID for the .env file:
-#   id mariofishy
+#   id youruser
 # ==============================================================================
 
 name: jellyfin-reel-sort
@@ -63,18 +63,18 @@ services:
     volumes:
       # Jellyfin application data: database, metadata, user accounts, settings.
       # Back this up if you want to preserve your library metadata.
-      - ${JELLYFIN_CONFIG:-/home/mariofishy/Jellyfin/config}:/config
+      - ${JELLYFIN_CONFIG:-${HOME:-/home/user}/Jellyfin/config}:/config
 
       # Jellyfin cache: transcoded segments, image thumbnails, subtitle cache.
       # Safe to delete — Jellyfin regenerates it automatically.
-      - ${JELLYFIN_CACHE:-/home/mariofishy/Jellyfin/cache}:/cache
+      - ${JELLYFIN_CACHE:-${HOME:-/home/user}/Jellyfin/cache}:/cache
 
       # Organized media library. Jellyfin reads and writes here.
       # Write access is required for subtitle plugins (OpenSubtitles, etc.) which
       # save .srt/.ass files directly alongside video files in this directory.
       # sorter.py hardlinks files INTO here from ~/Jellyfin/downloads.
       # Both trees live on the same partition — hardlinks are fully preserved.
-      - ${MEDIA_DIR:-/home/mariofishy/media}:/media
+      - ${MEDIA_DIR:-${HOME:-/home/user}/media}:/media
 
     # ── Intel QuickSync / VAAPI ───────────────────────────────────────────────
     # Exposes the GPU render device to the container.

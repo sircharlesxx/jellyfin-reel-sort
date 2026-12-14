@@ -81,13 +81,15 @@ Once installed, these easy commands are available to use from anywhere on your s
 
 | Command | What it does |
 | :--- | :--- |
-| ⚡ `putsync.sh` | **The Auto-Sync:** Checks the cloud, downloads new stuff, sorts it, and tells Jellyfin. Run this on a schedule! |
-| 🎯 `get_movie.sh` | **The Quick Grab:** Search your cloud for a specific movie and download it right now. |
-| 📦 `initial-import.sh` | **The Organizer:** Already have a messy folder of downloads? This instantly sorts and links them all into Jellyfin. |
-| 🗑️ `delete.sh` | **The Janitor:** Easily delete a movie from Jellyfin, your hard drive, AND the cloud all at once to save space. |
-| 🐳 `jellyfin-docker-setup.sh` | **The Installer:** Quickly setup or reset a pristine Jellyfin server using Docker. |
+| 🎛️ `reel-sort.sh` | **The Control Dashboard:** Modern TUI hub with live Jellyfin/disk status, logs, and launcher for every tool! |
+| ⚡ `putsync.sh` | **The Auto-Sync:** Checks the cloud, downloads new stuff, sorts it, and tells Jellyfin. Supports `--skip-warmup`, `--dry-run`, `--status`. |
+| 🎯 `get_movie.sh` | **The Quick Grab:** Interactive TUI to browse/search your cloud remote, queue multiple files, pick stream concurrency, and download now. |
+| 📦 `initial-import.sh` | **The Organizer:** Guided TUI wizard to sort & hardlink existing downloads into Jellyfin (`--fast`, `--with-subs`, `--dry-run`, `--yes`). |
+| 🗑️ `delete.sh` | **The Magic Janitor:** Split-pane TUI with ASCII art, tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`), exact inode matching, Season/Episode drill-down, live filter, disk bar, and `--dry-run`! |
+| 🐳 `jellyfin-docker-setup.sh` | **The Installer:** Guided TUI to setup or repair a Jellyfin container with Intel QuickSync & real NAS paths. |
+| ⚙️ `install.sh` | **The Setup Wizard:** Interactive TUI setup for paths, dependencies, rclone remote, and `.env` / config sync. |
 
-> 💡 **Tip:** We automatically create shortcuts for you, so you can just type `get_movie.sh` anywhere without navigating to a specific folder!
+> 💡 **Tip:** We automatically create shortcuts in `~/.local/bin/`, so you can run `reel-sort.sh`, `delete.sh`, or `get_movie.sh` from anywhere!
 
 ---
 
@@ -98,14 +100,22 @@ Run these steps once on your NAS or Linux server to get everything set up from s
 ### Step 1 — Clone the repo
 
 ```bash
-cd /home/mariofishy
+cd ~
 git clone https://github.com/sircharlesxx/jellyfin-reel-sort.git
 cd jellyfin-reel-sort
 ```
 
 Everything lives in this folder. Future updates are just `git pull` from inside it.
 
-### Step 2 — Configure your environment
+### Step 2 — Run the Setup Wizard (or configure `.env` manually)
+
+You can run the guided TUI installer directly:
+
+```bash
+./install.sh
+```
+
+Or configure Docker `.env` manually:
 
 ```bash
 cp .env.example .env
@@ -116,8 +126,8 @@ Fill in your values:
 
 ```bash
 # Find your UID and GID
-id mariofishy
-# → uid=1000(mariofishy) gid=1000(mariofishy)
+id "$USER"
+# → uid=1000(youruser) gid=1000(youruser)
 ```
 
 ```env
@@ -176,7 +186,7 @@ sudo crontab -e
 Add this line at the bottom:
 
 ```cron
-*/5 * * * * /home/mariofishy/jellyfin-reel-sort/putsync.sh >/dev/null 2>&1
+*/5 * * * * /path/to/jellyfin-reel-sort/putsync.sh >/dev/null 2>&1
 ```
 
 ### Step 8 — Configure rclone for your cloud storage
@@ -202,7 +212,7 @@ echo 'JELLYFIN_API_KEY="your-key-here"' >> ~/.config/jellyfin-reel-sort.conf
 ### Updating in the future
 
 ```bash
-cd /home/mariofishy/jellyfin-reel-sort
+cd ~/jellyfin-reel-sort
 git pull
 ```
 
@@ -226,8 +236,8 @@ Fill in your user's UID, GID, and timezone:
 
 ```bash
 # Find your UID and GID
-id mariofishy
-# → uid=1000(mariofishy) gid=1000(mariofishy) ...
+id "$USER"
+# → uid=1000(youruser) gid=1000(youruser) ...
 ```
 
 ### 2. Install the Intel QuickSync VAAPI driver on the host
@@ -271,7 +281,7 @@ Go to **Dashboard → Playback → Transcoding**:
 ### Directory layout expected by Docker Compose
 
 ```text
-~/media/                    ← mounted as /media (read-only inside container)
+~/media/                    ← mounted as /media (read-write inside container for subtitle plugins)
   ├── Movies/
   │     └── My Movie (2024)/
   └── Shows/
@@ -291,7 +301,7 @@ Go to **Dashboard → Playback → Transcoding**:
 If Jellyfin logs `Permission denied opening /dev/dri/renderD128`, find your render group GID and set it explicitly:
 
 ```bash
-stat -c %G /dev/dri/renderD128
+stat -c %g /dev/dri/renderD128
 # → e.g. 105
 ```
 
@@ -322,19 +332,26 @@ Type `crontab -e` in your terminal, and add this line at the bottom:
 ```
 
 ### 3. "My hard drive is full, I need to delete some stuff!"
-Run the cleaner to remove media everywhere at once:
+Run the **Magic Janitor TUI** to safely clean media across Jellyfin, downloads, and cloud storage:
 ```bash
-delete.sh
+delete.sh              # Full interactive TUI
+delete.sh --dry-run    # Preview deletions & true freed space without touching files
 ```
 > **What the Magic Janitor does behind the scenes:**  
-> If you just delete a movie inside the Jellyfin app, the original massive file is still hiding in your `downloads/` folder eating space, and your cloud sync might redownload it! `delete.sh` fixes this by:
-> 1. Giving you an interactive menu to browse/search your library.
-> 2. Finding both the perfectly named `media/` file and the messy original `downloads/` file.
-> 3. Calculating exactly how much space you'll reclaim.
-> 4. Deleting local files and (optionally) purging it from your cloud storage.
-> 5. Automatically pinging Jellyfin so it instantly disappears from your screen.
+> If you just delete a movie inside the Jellyfin app, the original massive file is still hiding in your `downloads/` folder eating space, and your cloud sync might redownload it! `delete.sh` fixes this with:
+> 1. **Modern Split-Pane TUI & ASCII Art:** Live search filter (`/`), sorting (`s`), disk usage bar, and 4 tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`).
+> 2. **Exact Inode Matching:** Traces filesystem inodes `(st_dev, st_ino)` to find the exact source download file even when release filenames look completely different.
+> 3. **TV Show Season/Episode Drill-Down:** Delete an entire show, specific seasons, or single episodes.
+> 4. **Orphan Scanner:** Detects unlinked download files (`nlink=1`) wasting space outside Jellyfin.
+> 5. **True Reclaimable Space Math:** Accounts for remaining hardlinks so you know the exact bytes freed before confirming.
+> 6. **Automatic Jellyfin Refresh:** Pings Jellyfin so removed items vanish from your library immediately.
 
-### 4. "I already have a bunch of downloads, organize them!"
+### 4. "I want an all-in-one control dashboard!"
+```bash
+reel-sort.sh
+```
+
+### 5. "I already have a bunch of downloads, organize them!"
 ```bash
 initial-import.sh --fast
 ```
@@ -423,6 +440,7 @@ Want to peek under the hood? You can edit `~/.config/jellyfin-reel-sort.conf` to
 | `SYNC_STREAMS` | Number of concurrent HTTP Range streams per file (higher = saturates more bandwidth) | `4` |
 | `CLEANUP_MODE` | Should we delete the raw download after linking? (`none`, `delete`, or `move`) | `none` (saves the file for seeding) |
 | `DOWNLOAD_SUBTITLES` | Automatically fetch subtitles for your media? | `true` |
+| `MODEM_WARMUP` | Run 5s speed warm-up + 15s cool-off before `putsync.sh`? (`true`/`false`) | `true` |
 
 ---
 
