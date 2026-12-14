@@ -258,6 +258,10 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
 
     movies: List[MediaItem] = []
     shows: List[MediaItem] = []
+    all_movie_inodes: Set[InodeKey] = set()
+    total_movies_bytes = 0
+    all_show_inodes: Set[InodeKey] = set()
+    total_shows_bytes = 0
 
     # 1. Scan Movies
     if movies_dir and os.path.isdir(movies_dir):
@@ -306,6 +310,9 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                 if ino not in seen_inodes:
                     seen_inodes.add(ino)
                     total_size += st.st_size
+                if ino not in all_movie_inodes:
+                    all_movie_inodes.add(ino)
+                    total_movies_bytes += st.st_size
                 if is_video_file(os.path.basename(fpath)):
                     total_videos += 1
                     if ino in dl_inode_map:
@@ -386,6 +393,9 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                         if ino not in show_seen_inodes:
                             show_seen_inodes.add(ino)
                             show_size += st.st_size
+                        if ino not in all_show_inodes:
+                            all_show_inodes.add(ino)
+                            total_shows_bytes += st.st_size
                         season_size += st.st_size
 
                         fname = os.path.basename(fpath)
@@ -436,6 +446,9 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                     if ino not in show_seen_inodes:
                         show_seen_inodes.add(ino)
                         show_size += st.st_size
+                    if ino not in all_show_inodes:
+                        all_show_inodes.add(ino)
+                        total_shows_bytes += st.st_size
                     if is_video_file(child.name):
                         show_videos += 1
                         ep_dls = sorted(dl_inode_map.get(ino, []))
@@ -521,8 +534,8 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
         shows=shows,
         orphans=orphans,
         downloads_inode_map=dl_inode_map,
-        total_movies_size=sum(m.size for m in movies),
-        total_shows_size=sum(s.size for s in shows),
+        total_movies_size=total_movies_bytes,
+        total_shows_size=total_shows_bytes,
         total_orphans_size=sum(o.size for o in orphans),
     )
 

@@ -31,6 +31,7 @@ from lib.config import (
     ReelConfig,
     VIDEO_EXTENSIONS,
     discover_jellyfin_url,
+    find_subfolder_ci,
     is_sample_or_extra,
     is_subpath,
     is_video_file,
@@ -993,6 +994,294 @@ def _link_accompanying_subtitle(
             cleanup_source(inc_sub, cfg=cfg, dry_run=dry_run)
 
 
+_METADATA_EXTS = (".nfo", ".jpg", ".jpeg", ".png", ".webp", ".bif", ".tbn")
+_SUB_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub", ".idx")
+
+
+def _score_library_keeper(video_path: str) -> Tuple[int, int, int, float, int]:
+    """
+    Score a library video path to decide which duplicate hardlink folder to keep.
+    Higher score wins: prefers folders with Jellyfin metadata (.nfo/artwork),
+    more companion files/episodes, older directory creation/modification time, and cleaner paths.
+    """
+    parent = os.path.dirname(video_path)
+    meta_count = 0
+    sub_count = 0
+    other_videos = 0
+
+    try:
+        parent_mtime = os.stat(parent, follow_symlinks=False).st_mtime
+    except OSError:
+        parent_mtime = 0.0
+
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    lname = entry.name.lower()
+                    if lname.endswith(_METADATA_EXTS):
+                        meta_count += 1
+                    elif lname.endswith(_SUB_EXTS):
+                        sub_count += 1
+                    elif entry.path != video_path and is_video_file(entry.name):
+                        other_videos += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    # For TV Season folders, include metadata/seasons from show root as tie-supporting signal
+    parent_base = os.path.basename(parent)
+    if re.match(r"^(season|specials)\b", parent_base, flags=re.IGNORECASE):
+        show_root = os.path.dirname(parent)
+        try:
+            with os.scandir(show_root) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if entry.name.lower().endswith(_METADATA_EXTS):
+                                meta_count += 1
+                        elif entry.is_dir(follow_symlinks=False) and entry.path != parent:
+                            other_videos += 1
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    return (1 if meta_count > 0 else 0, meta_count + sub_count, other_videos, -parent_mtime, -len(video_path))
+
+
+def _index_library_inodes(shows_dir: str, movies_dir: str) -> Dict[Tuple[int, int], str]:
+    """Index all existing library video inodes -> preferred file path to prevent duplicate links."""
+    inodes: Dict[Tuple[int, int], str] = {}
+    scores: Dict[Tuple[int, int], Tuple[int, int, int, float, int]] = {}
+    for root_dir in (movies_dir, shows_dir):
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for cur, _, files in os.walk(root_dir):
+            for fname in sorted(files):
+                if not is_video_file(fname):
+                    continue
+                fpath = os.path.join(cur, fname)
+                try:
+                    st = os.stat(fpath, follow_symlinks=False)
+                except OSError:
+                    continue
+                ino = (st.st_dev, st.st_ino)
+                sc = _score_library_keeper(fpath)
+                if ino not in inodes or sc > scores[ino]:
+                    inodes[ino] = fpath
+                    scores[ino] = sc
+    return inodes
+
+
+def _find_existing_video_ci(dest_dir: str, stem: str, ext: str) -> Optional[str]:
+    """Find an existing video matching stem case-insensitively inside dest_dir."""
+    if not dest_dir or not os.path.isdir(dest_dir):
+        return None
+    exact = os.path.join(dest_dir, f"{stem}{ext}")
+    if os.path.exists(exact):
+        return exact
+    target_stem = stem.lower()
+    target_ext = ext.lower()
+    fallback: Optional[str] = None
+    try:
+        for entry in sorted(os.scandir(dest_dir), key=lambda e: e.name.lower()):
+            if not entry.is_file() or not is_video_file(entry.name):
+                continue
+            cur_stem, cur_ext = os.path.splitext(entry.name)
+            if cur_stem.lower() == target_stem:
+                if cur_ext.lower() == target_ext:
+                    return entry.path
+                if fallback is None:
+                    fallback = entry.path
+    except OSError:
+        pass
+    return fallback
+
+
+def dedupe_library(
+    cfg: Optional[ReelConfig] = None,
+    dry_run: bool = False,
+    quiet: bool = False,
+    json_output: bool = False,
+) -> Dict[str, Any]:
+    """
+    Safely remove duplicate hardlinks inside Shows/ and Movies/ sharing the exact same inode.
+    Never modifies downloads_dir, keeps metadata-rich/older folders, and preserves unique subtitles.
+    """
+    c = _get_cfg(cfg)
+    inode_groups: Dict[Tuple[int, int], List[str]] = {}
+
+    for root_dir in (c.movies_dir, c.shows_dir):
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for cur, _, files in os.walk(root_dir):
+            for fname in sorted(files):
+                if not is_video_file(fname):
+                    continue
+                fpath = os.path.join(cur, fname)
+                try:
+                    st = os.stat(fpath, follow_symlinks=False)
+                except OSError:
+                    continue
+                inode_groups.setdefault((st.st_dev, st.st_ino), []).append(fpath)
+
+    dup_groups = [(ino, sorted(paths)) for ino, paths in inode_groups.items() if len(paths) >= 2]
+    removed_files: List[str] = []
+    kept_files: List[str] = []
+    pruned_dirs: List[str] = []
+    real_roots = {os.path.realpath(r) for r in (c.movies_dir, c.shows_dir) if r}
+
+    if not json_output and not quiet:
+        mode_lbl = "[dry-run] " if dry_run else ""
+        print(f"[+] {mode_lbl}Scanning {c.movies_dir} & {c.shows_dir} for duplicate hardlinks...")
+        print(f"[+] Found {len(dup_groups)} duplicate inode group(s).")
+
+    for _, paths in dup_groups:
+        ranked = sorted(paths, key=_score_library_keeper, reverse=True)
+        keeper = ranked[0]
+        duplicates = ranked[1:]
+        kept_files.append(keeper)
+        keeper_dir = os.path.dirname(keeper)
+        keeper_stem = os.path.splitext(os.path.basename(keeper))[0]
+
+        if not json_output and not quiet:
+            print(f"\n  [KEEP] {keeper}")
+
+        for dup_path in duplicates:
+            if not (os.path.exists(keeper) and os.path.exists(dup_path)):
+                continue
+            try:
+                if not os.path.samefile(keeper, dup_path) or os.path.realpath(keeper) == os.path.realpath(dup_path):
+                    continue
+            except OSError:
+                continue
+
+            if not (
+                (c.movies_dir and is_subpath(dup_path, c.movies_dir))
+                or (c.shows_dir and is_subpath(dup_path, c.shows_dir))
+            ):
+                continue
+
+            if dry_run:
+                removed_files.append(dup_path)
+                if not json_output and not quiet:
+                    print(f"  [dry-run] REMOVE DUPLICATE: {dup_path}")
+                continue
+
+            dup_dir = os.path.dirname(dup_path)
+            dup_stem = os.path.splitext(os.path.basename(dup_path))[0]
+            try:
+                os.unlink(dup_path)
+                removed_files.append(dup_path)
+                if not json_output and not quiet:
+                    print(f"  [-] Removed duplicate hardlink: {dup_path}")
+            except OSError as exc:
+                if not json_output and not quiet:
+                    print(f"  [!] Failed removing {dup_path}: {exc}")
+                continue
+
+            nosubs_marker = f"{dup_path}.nosubs"
+            if os.path.isfile(nosubs_marker):
+                try:
+                    os.unlink(nosubs_marker)
+                except OSError:
+                    pass
+
+            # Clean or preserve companion subtitles before pruning dup_dir
+            try:
+                keeper_subs = [
+                    os.path.join(keeper_dir, f)
+                    for f in os.listdir(keeper_dir)
+                    if f.lower().endswith(_SUB_EXTS)
+                ]
+            except OSError:
+                keeper_subs = []
+
+            try:
+                dup_entries = list(os.listdir(dup_dir))
+            except OSError:
+                dup_entries = []
+
+            for entry_name in dup_entries:
+                if not entry_name.lower().endswith(_SUB_EXTS):
+                    continue
+                if not entry_name.lower().startswith(dup_stem.lower()):
+                    continue
+                sub_path = os.path.join(dup_dir, entry_name)
+                if not os.path.isfile(sub_path):
+                    continue
+                suffix = entry_name[len(dup_stem):]
+                target_sub = os.path.join(keeper_dir, f"{keeper_stem}{suffix}")
+                same_as_keeper = False
+                for ks in keeper_subs:
+                    try:
+                        if os.path.samefile(sub_path, ks):
+                            same_as_keeper = True
+                            break
+                    except OSError:
+                        continue
+                if same_as_keeper or os.path.exists(target_sub):
+                    try:
+                        os.unlink(sub_path)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        shutil.move(sub_path, target_sub)
+                        keeper_subs.append(target_sub)
+                    except OSError:
+                        pass
+
+            # Prune strictly empty duplicate directories stopping before Movies/ & Shows/ roots
+            cur = dup_dir
+            while cur:
+                real_cur = os.path.realpath(cur)
+                if real_cur in real_roots:
+                    break
+                if not (
+                    (c.movies_dir and is_subpath(cur, c.movies_dir))
+                    or (c.shows_dir and is_subpath(cur, c.shows_dir))
+                ):
+                    break
+                try:
+                    if not os.listdir(cur):
+                        os.rmdir(cur)
+                        pruned_dirs.append(cur)
+                        if not json_output and not quiet:
+                            print(f"  [-] Pruned empty duplicate folder: {cur}")
+                        cur = os.path.dirname(cur)
+                    else:
+                        break
+                except OSError:
+                    break
+
+    if not dry_run and removed_files:
+        jf_url = discover_jellyfin_url(c.jellyfin_url)
+        trigger_jellyfin_refresh(jf_url, c.jellyfin_api_key, quiet=quiet or json_output)
+
+    summary: Dict[str, Any] = {
+        "dry_run": dry_run,
+        "groups_found": len(dup_groups),
+        "removed_files": removed_files,
+        "pruned_dirs": pruned_dirs,
+        "kept_files": kept_files,
+    }
+    if json_output:
+        print(json.dumps(summary, indent=2))
+    elif not quiet:
+        prefix = "[dry-run] " if dry_run else ""
+        print(
+            f"\n[+] {prefix}Dedupe complete: {len(dup_groups)} group(s), "
+            f"{len(removed_files)} duplicate file(s) {'to remove' if dry_run else 'removed'}, "
+            f"{len(pruned_dirs)} folder(s) pruned."
+        )
+    return summary
+
+
 def process_files(
     target: Optional[str] = None,
     cfg: Optional[ReelConfig] = None,
@@ -1056,6 +1345,8 @@ def process_files(
     if not dry_run:
         os.makedirs(c.shows_dir, exist_ok=True)
         os.makedirs(c.movies_dir, exist_ok=True)
+
+    library_inodes = _index_library_inodes(c.shows_dir, c.movies_dir)
 
     if c.enable_subtitles and not dry_run:
         sanitize_all_existing_subtitles(c, quiet=quiet or json_output)
@@ -1140,75 +1431,102 @@ def process_files(
                 year = info.get("year")
                 season_folder = f"Season {s_num:02d}"
                 ext = os.path.splitext(file)[1].lower()
-                clean_stem = f"{show_name} - {ep_tag}"
-                clean_name = f"{clean_stem}{ext}"
-                dest_dir = os.path.join(c.shows_dir, show_name, season_folder)
-                dest_path = os.path.join(dest_dir, clean_name)
-
+                src_ino = (st.st_dev, st.st_ino)
                 action = "none"
-                if not os.path.exists(dest_path):
-                    if dry_run:
-                        action = "would_link"
-                        new_media_linked += 1
-                        if not quiet and not json_output:
-                            print(f"[dry-run] Would link Show: {clean_name}")
+
+                if src_ino in library_inodes and os.path.exists(library_inodes[src_ino]):
+                    dest_path = library_inodes[src_ino]
+                    dest_dir = os.path.dirname(dest_path)
+                    clean_stem = os.path.splitext(os.path.basename(dest_path))[0]
+                    action = "existing"
+                    existing_count += 1
+                    if verbose:
+                        print(f"Existing Show (inode match): {os.path.basename(dest_path)}")
+                    if c.cleanup_mode in ("delete", "move"):
+                        cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                else:
+                    existing_show = find_subfolder_ci(c.shows_dir, show_name)
+                    if existing_show:
+                        show_root = existing_show
+                        show_name = os.path.basename(existing_show)
                     else:
-                        os.makedirs(dest_dir, exist_ok=True)
-                        ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
-                        if ok:
-                            action = detail
+                        show_root = os.path.join(c.shows_dir, show_name)
+
+                    clean_stem = f"{show_name} - {ep_tag}"
+                    clean_name = f"{clean_stem}{ext}"
+                    existing_season = find_subfolder_ci(show_root, season_folder)
+                    dest_dir = existing_season or os.path.join(show_root, season_folder)
+                    existing_vid = _find_existing_video_ci(dest_dir, clean_stem, ext)
+                    dest_path = existing_vid or os.path.join(dest_dir, clean_name)
+
+                    if not os.path.exists(dest_path):
+                        if dry_run:
+                            action = "would_link"
                             new_media_linked += 1
                             if not quiet and not json_output:
-                                print(f"Linked Show: {clean_name}")
-                            cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                print(f"[dry-run] Would link Show: {clean_name}")
                         else:
-                            error_count += 1
-                            if not quiet and not json_output:
-                                print(f"Error linking {file}: {detail}")
-                            continue
-                else:
-                    try:
-                        if os.path.samefile(source_path, dest_path):
-                            action = "existing"
-                            existing_count += 1
-                            if verbose:
-                                print(f"Existing Show: {clean_name}")
-                            if c.cleanup_mode in ("delete", "move"):
+                            os.makedirs(dest_dir, exist_ok=True)
+                            ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
+                            if ok:
+                                action = detail
+                                new_media_linked += 1
+                                library_inodes[src_ino] = dest_path
+                                if not quiet and not json_output:
+                                    print(f"Linked Show: {clean_name}")
                                 cleanup_source(source_path, cfg=c, dry_run=dry_run)
-                        else:
-                            existing_size = os.path.getsize(dest_path)
-                            if st.st_size > existing_size:
-                                if dry_run:
-                                    action = "would_relink"
-                                    new_media_linked += 1
-                                    relinked_count += 1
-                                    if not quiet and not json_output:
-                                        print(f"[dry-run] Would upgrade Show: {clean_name}")
-                                else:
-                                    os.remove(dest_path)
-                                    ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
-                                    if ok:
-                                        action = f"re{detail}"
+                            else:
+                                error_count += 1
+                                if not quiet and not json_output:
+                                    print(f"Error linking {file}: {detail}")
+                                continue
+                    else:
+                        try:
+                            if os.path.samefile(source_path, dest_path):
+                                action = "existing"
+                                existing_count += 1
+                                library_inodes[src_ino] = dest_path
+                                if verbose:
+                                    print(f"Existing Show: {os.path.basename(dest_path)}")
+                                if c.cleanup_mode in ("delete", "move"):
+                                    cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                            else:
+                                existing_size = os.path.getsize(dest_path)
+                                if st.st_size > existing_size:
+                                    upgrade_dest = os.path.join(dest_dir, clean_name)
+                                    if dry_run:
+                                        action = "would_relink"
                                         new_media_linked += 1
                                         relinked_count += 1
                                         if not quiet and not json_output:
-                                            print(f"Re-linked Show (larger upgrade): {clean_name}")
-                                        cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                            print(f"[dry-run] Would upgrade Show: {clean_name}")
                                     else:
-                                        error_count += 1
-                                        if not quiet and not json_output:
-                                            print(f"Error re-linking {file}: {detail}")
-                                        continue
-                            else:
-                                action = "collision_kept_existing"
-                                existing_count += 1
-                                if not quiet and not json_output:
-                                    print(
-                                        f"  [!] Skipping {file}: destination {clean_name} already exists "
-                                        f"with larger or equal size ({existing_size} >= {st.st_size} bytes)"
-                                    )
-                    except OSError:
-                        existing_count += 1
+                                        os.remove(dest_path)
+                                        ok, detail = _link_or_copy(source_path, upgrade_dest, copy_fallback=copy_fallback)
+                                        if ok:
+                                            dest_path = upgrade_dest
+                                            action = f"re{detail}"
+                                            new_media_linked += 1
+                                            relinked_count += 1
+                                            library_inodes[src_ino] = dest_path
+                                            if not quiet and not json_output:
+                                                print(f"Re-linked Show (larger upgrade): {clean_name}")
+                                            cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                        else:
+                                            error_count += 1
+                                            if not quiet and not json_output:
+                                                print(f"Error re-linking {file}: {detail}")
+                                            continue
+                                else:
+                                    action = "collision_kept_existing"
+                                    existing_count += 1
+                                    if not quiet and not json_output:
+                                        print(
+                                            f"  [!] Skipping {file}: destination {os.path.basename(dest_path)} already exists "
+                                            f"with larger or equal size ({existing_size} >= {st.st_size} bytes)"
+                                        )
+                        except OSError:
+                            existing_count += 1
 
                 inc_sub = find_accompanying_subtitles(root, file, s_num=s_num, e_num=e_first)
                 if inc_sub:
@@ -1236,74 +1554,99 @@ def process_files(
                     continue
                 folder_name = f"{movie_name} ({year})" if year else movie_name
                 ext = os.path.splitext(file)[1].lower()
-                clean_name = f"{folder_name}{ext}"
-                dest_dir = os.path.join(c.movies_dir, folder_name)
-                dest_path = os.path.join(dest_dir, clean_name)
-
+                src_ino = (st.st_dev, st.st_ino)
                 action = "none"
-                if not os.path.exists(dest_path):
-                    if dry_run:
-                        action = "would_link"
-                        new_media_linked += 1
-                        if not quiet and not json_output:
-                            print(f"[dry-run] Would link Movie: {clean_name}")
+
+                if src_ino in library_inodes and os.path.exists(library_inodes[src_ino]):
+                    dest_path = library_inodes[src_ino]
+                    dest_dir = os.path.dirname(dest_path)
+                    folder_name = os.path.splitext(os.path.basename(dest_path))[0]
+                    action = "existing"
+                    existing_count += 1
+                    if verbose:
+                        print(f"Existing Movie (inode match): {os.path.basename(dest_path)}")
+                    if c.cleanup_mode in ("delete", "move"):
+                        cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                else:
+                    existing_movie = find_subfolder_ci(c.movies_dir, folder_name)
+                    if existing_movie:
+                        dest_dir = existing_movie
+                        folder_name = os.path.basename(existing_movie)
                     else:
-                        os.makedirs(dest_dir, exist_ok=True)
-                        ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
-                        if ok:
-                            action = detail
+                        dest_dir = os.path.join(c.movies_dir, folder_name)
+
+                    clean_name = f"{folder_name}{ext}"
+                    existing_vid = _find_existing_video_ci(dest_dir, folder_name, ext)
+                    dest_path = existing_vid or os.path.join(dest_dir, clean_name)
+
+                    if not os.path.exists(dest_path):
+                        if dry_run:
+                            action = "would_link"
                             new_media_linked += 1
                             if not quiet and not json_output:
-                                print(f"Linked Movie: {clean_name}")
-                            cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                print(f"[dry-run] Would link Movie: {clean_name}")
                         else:
-                            error_count += 1
-                            if not quiet and not json_output:
-                                print(f"Error linking {file}: {detail}")
-                            continue
-                else:
-                    try:
-                        if os.path.samefile(source_path, dest_path):
-                            action = "existing"
-                            existing_count += 1
-                            if verbose:
-                                print(f"Existing Movie: {clean_name}")
-                            if c.cleanup_mode in ("delete", "move"):
+                            os.makedirs(dest_dir, exist_ok=True)
+                            ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
+                            if ok:
+                                action = detail
+                                new_media_linked += 1
+                                library_inodes[src_ino] = dest_path
+                                if not quiet and not json_output:
+                                    print(f"Linked Movie: {clean_name}")
                                 cleanup_source(source_path, cfg=c, dry_run=dry_run)
-                        else:
-                            existing_size = os.path.getsize(dest_path)
-                            if st.st_size > existing_size:
-                                if dry_run:
-                                    action = "would_relink"
-                                    new_media_linked += 1
-                                    relinked_count += 1
-                                    if not quiet and not json_output:
-                                        print(f"[dry-run] Would upgrade Movie: {clean_name}")
-                                else:
-                                    os.remove(dest_path)
-                                    ok, detail = _link_or_copy(source_path, dest_path, copy_fallback=copy_fallback)
-                                    if ok:
-                                        action = f"re{detail}"
+                            else:
+                                error_count += 1
+                                if not quiet and not json_output:
+                                    print(f"Error linking {file}: {detail}")
+                                continue
+                    else:
+                        try:
+                            if os.path.samefile(source_path, dest_path):
+                                action = "existing"
+                                existing_count += 1
+                                library_inodes[src_ino] = dest_path
+                                if verbose:
+                                    print(f"Existing Movie: {os.path.basename(dest_path)}")
+                                if c.cleanup_mode in ("delete", "move"):
+                                    cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                            else:
+                                existing_size = os.path.getsize(dest_path)
+                                if st.st_size > existing_size:
+                                    upgrade_dest = os.path.join(dest_dir, clean_name)
+                                    if dry_run:
+                                        action = "would_relink"
                                         new_media_linked += 1
                                         relinked_count += 1
                                         if not quiet and not json_output:
-                                            print(f"Re-linked Movie (larger upgrade): {clean_name}")
-                                        cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                            print(f"[dry-run] Would upgrade Movie: {clean_name}")
                                     else:
-                                        error_count += 1
-                                        if not quiet and not json_output:
-                                            print(f"Error re-linking {file}: {detail}")
-                                        continue
-                            else:
-                                action = "collision_kept_existing"
-                                existing_count += 1
-                                if not quiet and not json_output:
-                                    print(
-                                        f"  [!] Skipping {file}: destination {clean_name} already exists "
-                                        f"with larger or equal size ({existing_size} >= {st.st_size} bytes)"
-                                    )
-                    except OSError:
-                        existing_count += 1
+                                        os.remove(dest_path)
+                                        ok, detail = _link_or_copy(source_path, upgrade_dest, copy_fallback=copy_fallback)
+                                        if ok:
+                                            dest_path = upgrade_dest
+                                            action = f"re{detail}"
+                                            new_media_linked += 1
+                                            relinked_count += 1
+                                            library_inodes[src_ino] = dest_path
+                                            if not quiet and not json_output:
+                                                print(f"Re-linked Movie (larger upgrade): {clean_name}")
+                                            cleanup_source(source_path, cfg=c, dry_run=dry_run)
+                                        else:
+                                            error_count += 1
+                                            if not quiet and not json_output:
+                                                print(f"Error re-linking {file}: {detail}")
+                                            continue
+                                else:
+                                    action = "collision_kept_existing"
+                                    existing_count += 1
+                                    if not quiet and not json_output:
+                                        print(
+                                            f"  [!] Skipping {file}: destination {os.path.basename(dest_path)} already exists "
+                                            f"with larger or equal size ({existing_size} >= {st.st_size} bytes)"
+                                        )
+                        except OSError:
+                            existing_count += 1
 
                 inc_sub = find_accompanying_subtitles(root, file)
                 if inc_sub:
@@ -1372,6 +1715,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("target", nargs="?", help="Optional file or directory to process")
     parser.add_argument("extra", nargs="*", help="Legacy positional arguments for --pre-sync")
     parser.add_argument("--pre-sync", action="store_true", help="Check remote vs library duplicates")
+    parser.add_argument(
+        "--dedupe",
+        action="store_true",
+        help="Safely remove duplicate library hardlinks (same inode), preserving original metadata folders",
+    )
     parser.add_argument("--exclude-file", help="Path to write rclone exclude list (--pre-sync)")
     parser.add_argument("--remote", help="Override rclone remote name")
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying disk")
@@ -1402,6 +1750,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         ex_file = args.exclude_file or args.target
         rem_name = args.remote or (args.extra[0] if args.extra else None)
         pre_sync_check(exclude_file=ex_file, remote_name=rem_name, cfg=cfg, dry_run=args.dry_run)
+        return 0
+
+    if args.dedupe:
+        dedupe_library(cfg=cfg, dry_run=args.dry_run, quiet=args.quiet, json_output=args.json)
         return 0
 
     res = process_files(

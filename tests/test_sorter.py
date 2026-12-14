@@ -173,6 +173,71 @@ class TestSorter(unittest.TestCase):
         self.assertFalse(os.path.exists(rel_dir))
         self.assertTrue(os.path.isfile(os.path.join(self.movies, "Blade Runner (1982)", "Blade Runner (1982).mkv")))
 
+    def test_no_duplicate_on_existing_inode_or_case_variant_folders(self) -> None:
+        dl_mov = _make_video(os.path.join(self.dl, "V.for.Vendetta.2005.2160p.mkv"))
+        legacy_mov_dir = os.path.join(self.movies, "V For Vendetta (2005)")
+        os.makedirs(legacy_mov_dir, exist_ok=True)
+        legacy_mov = os.path.join(legacy_mov_dir, "V For Vendetta (2005).mkv")
+        os.link(dl_mov, legacy_mov)
+        with open(os.path.join(legacy_mov_dir, "movie.nfo"), "w", encoding="utf-8") as f:
+            f.write("<movie><title>V for Vendetta</title></movie>")
+
+        res_mov = sorter.process_files(cfg=self._cfg(), quiet=True)
+        self.assertEqual(res_mov["linked"], 0)
+        self.assertEqual(res_mov["existing"], 1)
+        self.assertEqual(os.listdir(self.movies), ["V For Vendetta (2005)"])
+
+        # Legacy-cased show folder should also reuse existing casing for brand-new episodes
+        legacy_season = os.path.join(self.shows, "Game Of Thrones", "Season 01")
+        _make_video(os.path.join(legacy_season, "Game Of Thrones - S01E01.mkv"))
+        _make_video(os.path.join(self.dl, "Game.of.Thrones.S01E02.1080p.mkv"))
+
+        res_ep = sorter.process_files(cfg=self._cfg(), quiet=True)
+        self.assertEqual(res_ep["linked"], 1)
+        self.assertEqual(os.listdir(self.shows), ["Game Of Thrones"])
+        self.assertTrue(os.path.isfile(os.path.join(legacy_season, "Game Of Thrones - S01E02.mkv")))
+
+    def test_dedupe_library_keeps_metadata_folder_and_preserves_downloads(self) -> None:
+        from tui.delete_tui import scan_library
+
+        dl_mov = _make_video(os.path.join(self.dl, "Manchester.by.the.Sea.2016.mkv"))
+        keep_dir = os.path.join(self.movies, "Manchester By The Sea (2016)")
+        dup_dir = os.path.join(self.movies, "Manchester by the Sea (2016)")
+        os.makedirs(keep_dir, exist_ok=True)
+        os.makedirs(dup_dir, exist_ok=True)
+
+        keep_mov = os.path.join(keep_dir, "Manchester By The Sea (2016).mkv")
+        dup_mov = os.path.join(dup_dir, "Manchester by the Sea (2016).mkv")
+        os.link(dl_mov, keep_mov)
+        os.link(dl_mov, dup_mov)
+        nfo_txt = "<movie><title>Manchester by the Sea</title></movie>"
+        with open(os.path.join(keep_dir, "movie.nfo"), "w", encoding="utf-8") as f:
+            f.write(nfo_txt)
+        with open(os.path.join(keep_dir, "folder.jpg"), "wb") as f:
+            f.write(b"jpg")
+
+        # scan_library header totals count unique video inodes once (+ metadata files)
+        cat = scan_library(self.shows, self.movies, self.dl)
+        self.assertEqual(len(cat.movies), 2)
+        self.assertEqual(cat.total_movies_size, (2 * 1024 * 1024) + len(nfo_txt.encode("utf-8")) + 3)
+
+        dry_res = sorter.dedupe_library(cfg=self._cfg(), dry_run=True, quiet=True)
+        self.assertEqual(dry_res["groups_found"], 1)
+        self.assertEqual(len(dry_res["removed_files"]), 1)
+        self.assertEqual(dry_res["removed_files"][0], dup_mov)
+        self.assertTrue(os.path.exists(keep_mov))
+        self.assertTrue(os.path.exists(dup_mov))
+
+        real_res = sorter.dedupe_library(cfg=self._cfg(), dry_run=False, quiet=True)
+        self.assertEqual(real_res["groups_found"], 1)
+        self.assertEqual(real_res["removed_files"], [dup_mov])
+        self.assertTrue(os.path.isfile(keep_mov))
+        self.assertTrue(os.path.isfile(os.path.join(keep_dir, "movie.nfo")))
+        self.assertTrue(os.path.isfile(os.path.join(keep_dir, "folder.jpg")))
+        self.assertFalse(os.path.exists(dup_dir))
+        self.assertTrue(os.path.isfile(dl_mov))
+        self.assertTrue(os.path.samefile(dl_mov, keep_mov))
+
 
 if __name__ == "__main__":
     unittest.main()
