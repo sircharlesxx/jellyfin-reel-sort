@@ -12,7 +12,9 @@ import unittest
 
 from lib.config import load_config, parse_shell_kv_file
 from lib.discovery import (
+    SymlinkInfo,
     detect_existing_hardlinks,
+    detect_existing_symlinks,
     discover_mounted_volumes,
     discover_rclone_configs,
     extract_putio_access_token,
@@ -217,6 +219,83 @@ class TestDiscoveryAndInstall(unittest.TestCase):
         self.assertIn("Read-Only Preflight Audit", txt)
         self.assertIn("Active Hardlink Pairs Detected", txt)
         self.assertIn("Rclone / Put.io Remotes", txt)
+
+    def test_detect_and_replace_stale_shadowing_copies(self) -> None:
+        fake_home = os.path.join(self.tmp, "home", "nasuser")
+        local_bin = os.path.join(fake_home, ".local", "bin")
+        shadow_bin = os.path.join(self.tmp, "usr_local_bin")
+        os.makedirs(local_bin, exist_ok=True)
+        os.makedirs(shadow_bin, exist_ok=True)
+
+        stale_del = os.path.join(shadow_bin, "delete.sh")
+        with open(stale_del, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho 'Jellyfin Reel Sort — Media Cleanup Tool'\n")
+
+        broken_sync = os.path.join(shadow_bin, "putsync.sh")
+        os.symlink("/old/clone/putsync.sh", broken_sync)
+
+        unrelated_install = os.path.join(shadow_bin, "install.sh")
+        with open(unrelated_install, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho unrelated\n")
+
+        detected = detect_existing_symlinks(fake_home, REPO_ROOT, extra_bin_dirs=[shadow_bin])
+        by_path = {s.link_path: s for s in detected}
+
+        self.assertIn(stale_del, by_path)
+        self.assertFalse(by_path[stale_del].is_symlink)
+        self.assertFalse(by_path[stale_del].points_to_repo)
+
+        self.assertIn(broken_sync, by_path)
+        self.assertTrue(by_path[broken_sync].is_symlink)
+        self.assertFalse(by_path[broken_sync].points_to_repo)
+
+        self.assertNotIn(unrelated_install, by_path)
+
+        report = run_preflight_audit("nasuser", fake_home, REPO_ROOT, scan_volumes=False)
+        report.symlinks.append(by_path[stale_del])
+        report_txt = format_preflight_report(report)
+        self.assertIn("[STALE COPY]", report_txt)
+        self.assertIn(stale_del, report_txt)
+
+        dl_dir = os.path.join(self.tmp, "downloads")
+        media_dir = os.path.join(self.tmp, "media")
+        conf_path = os.path.join(fake_home, ".config", "jellyfin-reel-sort.conf")
+        settings = {
+            "target_user": "nasuser",
+            "target_home": fake_home,
+            "real_home": fake_home,
+            "target_uid": os.getuid(),
+            "target_gid": os.getgid(),
+            "downloads_dir": dl_dir,
+            "media_dir": media_dir,
+            "shows_dir": os.path.join(media_dir, "Shows"),
+            "movies_dir": os.path.join(media_dir, "Movies"),
+            "cleanup_mode": "none",
+            "archive_dir": "",
+            "download_subtitles": "false",
+            "subtitle_languages": "en",
+            "python_bin": os.path.realpath(shutil.which("python3") or "python3"),
+            "remote_name": "put.io",
+            "rclone_config": "",
+            "jellyfin_url": "http://localhost:8096",
+            "jellyfin_api_key": "",
+            "log_file": os.path.join(self.tmp, "sync.log"),
+            "install_dir": local_bin,
+            "conf_path": conf_path,
+            "render_gid": "105",
+            "tz": "America/Chicago",
+            "sync_dotenv": False,
+            "shadow_dirs": [shadow_bin],
+        }
+        install_tui._apply_installation(settings)
+
+        self.assertTrue(os.path.islink(stale_del))
+        self.assertEqual(os.path.realpath(stale_del), os.path.realpath(os.path.join(REPO_ROOT, "delete.sh")))
+        self.assertTrue(os.path.islink(broken_sync))
+        self.assertEqual(os.path.realpath(broken_sync), os.path.realpath(os.path.join(REPO_ROOT, "putsync.sh")))
+        self.assertFalse(os.path.islink(unrelated_install))
+        with open(unrelated_install, "r", encoding="utf-8") as f:
+            self.assertIn("echo unrelated", f.read())
 
 
 if __name__ == "__main__":

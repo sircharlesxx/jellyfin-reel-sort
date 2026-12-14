@@ -165,6 +165,7 @@ class SymlinkInfo:
     target: str
     exists: bool
     points_to_repo: bool
+    is_symlink: bool = True
 
 
 @dataclass
@@ -581,8 +582,37 @@ def detect_existing_hardlinks(
     return pairs
 
 
-def detect_existing_symlinks(target_home: str, script_dir: str) -> List[SymlinkInfo]:
-    """Inspect ~/.local/bin and /usr/local/bin for existing Reel Sort symlinks."""
+_REEL_SORT_SCRIPT_MARKERS = (
+    "jellyfin reel sort",
+    "jellyfin-reel-sort",
+    "jellyfin_reel_sort",
+    "magic janitor",
+    "media cleanup tool",
+    "putsync.sh",
+    "sorter.py",
+    "reel-sort",
+    "tui/delete_tui.py",
+    "tui/install_tui.py",
+)
+
+
+def is_reel_sort_script(path: str) -> bool:
+    """Return True if a regular file looks like a Reel Sort script (not an unrelated tool)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    low = head.lower()
+    return any(marker in low for marker in _REEL_SORT_SCRIPT_MARKERS)
+
+
+def detect_existing_symlinks(
+    target_home: str,
+    script_dir: str,
+    extra_bin_dirs: Optional[Sequence[str]] = None,
+) -> List[SymlinkInfo]:
+    """Inspect ~/.local/bin, /root/.local/bin, and /usr/local/bin for Reel Sort links or stale copies."""
     names = (
         "putsync.sh",
         "get_movie.sh",
@@ -597,14 +627,29 @@ def detect_existing_symlinks(target_home: str, script_dir: str) -> List[SymlinkI
         "install.sh",
         "setup.sh",
     )
-    bin_dirs = [os.path.join(target_home, ".local", "bin"), "/usr/local/bin"]
     real_repo = os.path.realpath(script_dir)
+    raw_bin_dirs: List[str] = [os.path.join(target_home, ".local", "bin")]
+    if os.path.exists(target_home):
+        raw_bin_dirs.append(os.path.join(os.path.realpath(target_home), ".local", "bin"))
+    raw_bin_dirs.extend(["/root/.local/bin", "/usr/local/bin"])
+    if extra_bin_dirs:
+        raw_bin_dirs.extend(extra_bin_dirs)
+
+    bin_dirs: List[str] = []
+    seen_dirs: Set[str] = set()
+    for bdir in raw_bin_dirs:
+        if not bdir or not os.path.isdir(bdir):
+            continue
+        real_bdir = os.path.realpath(bdir)
+        if real_bdir == real_repo or real_bdir in seen_dirs:
+            continue
+        seen_dirs.add(real_bdir)
+        bin_dirs.append(bdir)
+
     found: List[SymlinkInfo] = []
     seen_paths: Set[str] = set()
 
     for bdir in bin_dirs:
-        if not os.path.isdir(bdir):
-            continue
         for name in names:
             lp = os.path.join(bdir, name)
             if lp in seen_paths:
@@ -621,6 +666,18 @@ def detect_existing_symlinks(target_home: str, script_dir: str) -> List[SymlinkI
                         target=raw_tgt,
                         exists=exists,
                         points_to_repo=in_repo,
+                        is_symlink=True,
+                    )
+                )
+            elif os.path.isfile(lp) and is_reel_sort_script(lp):
+                seen_paths.add(lp)
+                found.append(
+                    SymlinkInfo(
+                        link_path=lp,
+                        target="(regular file — shadows repo)",
+                        exists=True,
+                        points_to_repo=False,
+                        is_symlink=False,
                     )
                 )
     return found
@@ -1008,10 +1065,13 @@ def format_preflight_report(report: PreflightReport) -> str:
         lines.append("  - None sampled yet")
 
     lines.append("")
-    lines.append(f"[6] Existing Symlinks ({len(report.symlinks)}) & Cron Entries ({len(report.cron_entries)}):")
+    lines.append(f"[6] Existing Symlinks / PATH Entries ({len(report.symlinks)}) & Cron Entries ({len(report.cron_entries)}):")
     for s in report.symlinks:
-        st_lbl = "OK" if (s.exists and s.points_to_repo) else ("EXTERNAL" if s.exists else "BROKEN")
-        lines.append(f"  - [{st_lbl}] {s.link_path} -> {s.target}")
+        if not s.is_symlink:
+            lines.append(f"  - [STALE COPY] {s.link_path} — regular file shadowing repo! (re-run ./install.sh to replace)")
+        else:
+            st_lbl = "OK" if (s.exists and s.points_to_repo) else ("EXTERNAL" if s.exists else "BROKEN")
+            lines.append(f"  - [{st_lbl}] {s.link_path} -> {s.target}")
     for c in report.cron_entries:
         lines.append(f"  - [CRON] {c}")
     if not report.cron_entries:

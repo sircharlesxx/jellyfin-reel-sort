@@ -31,6 +31,7 @@ from lib.discovery import (
     discover_rclone_configs,
     extract_putio_access_token,
     format_preflight_report,
+    is_reel_sort_script,
     run_preflight_audit,
     scan_for_media_directories,
     verify_putio_token,
@@ -272,6 +273,50 @@ def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Option
             if os.path.lexists(dst):
                 os.unlink(dst)
             os.symlink(src, dst)
+
+    all_targets: Dict[str, str] = {s: os.path.join(SCRIPT_DIR, s) for s in scripts}
+    for target_s, alias_s in aliases:
+        all_targets[alias_s] = os.path.join(SCRIPT_DIR, target_s)
+
+    shadow_dirs = settings.get("shadow_dirs")
+    if shadow_dirs is None:
+        shadow_dirs = ["/usr/local/bin", "/root/.local/bin"]
+
+    real_repo = os.path.realpath(SCRIPT_DIR)
+    real_install = os.path.realpath(install_dir)
+    for sdir in shadow_dirs:
+        if not sdir or not os.path.isdir(sdir) or not os.access(sdir, os.W_OK):
+            continue
+        real_sdir = os.path.realpath(sdir)
+        if real_sdir in (real_repo, real_install):
+            continue
+        for name, repo_src in all_targets.items():
+            if not os.path.isfile(repo_src):
+                continue
+            cand = os.path.join(sdir, name)
+            if not os.path.lexists(cand):
+                continue
+            if os.path.islink(cand):
+                if os.path.realpath(cand) == os.path.realpath(repo_src):
+                    continue
+                if name in ("install.sh", "setup.sh"):
+                    try:
+                        raw_link = os.readlink(cand).lower()
+                    except OSError:
+                        raw_link = ""
+                    if "jellyfin-reel-sort" not in raw_link and not (os.path.isfile(cand) and is_reel_sort_script(cand)):
+                        continue
+                try:
+                    os.unlink(cand)
+                    os.symlink(repo_src, cand)
+                except OSError:
+                    pass
+            elif os.path.isfile(cand) and is_reel_sort_script(cand):
+                try:
+                    os.unlink(cand)
+                    os.symlink(repo_src, cand)
+                except OSError:
+                    pass
 
     if os.geteuid() == 0:
         for d in (os.path.dirname(conf_path), state_dir):
@@ -783,6 +828,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{theme.paint('Rclone Remotes:', theme.muted)}  {', '.join(r.name for r in report.rclone_remotes) if report.rclone_remotes else 'None detected'}",
             f"{theme.paint('Active Sync:', theme.muted)}     {theme.paint('PID ' + report.active_lock_pid + ' running (safe, will not interrupt)', theme.amber) if report.active_lock_pid else theme.paint('Idle', theme.emerald)}",
         ]
+        stale_entries = [s for s in report.symlinks if not s.points_to_repo]
+        if stale_entries:
+            diag_lines.append(
+                f"{theme.paint('PATH Warning:', theme.amber)}    {len(stale_entries)} stale/external script(s) shadowing repo (will be fixed)"
+            )
 
         proceed = modal_confirm(
             screen,

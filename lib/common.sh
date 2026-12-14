@@ -329,14 +329,15 @@ auto_symlink_scripts() {
 
     local -a scripts=(
         "putsync.sh" "get_movie.sh" "sorter.py" "delete.sh"
-        "initial-import.sh" "jellyfin-docker-setup.sh" "reel-sort.sh"
+        "initial-import.sh" "jellyfin-docker-setup.sh" "reel-sort.sh" "install.sh"
     )
-    local s src dst
+    local s src dst real_src
     for s in "${scripts[@]}"; do
         src="$script_dir/$s"
+        real_src="$(resolve_real_path "$src")"
         dst="$bin_dir/$s"
         if [ -f "$src" ]; then
-            if [ ! -L "$dst" ] || [ "$(readlink -f "$dst" 2>/dev/null || true)" != "$src" ]; then
+            if [ ! -L "$dst" ] || [ "$(resolve_real_path "$dst")" != "$real_src" ]; then
                 ln -sf "$src" "$dst" 2>/dev/null || true
             fi
         fi
@@ -349,6 +350,56 @@ auto_symlink_scripts() {
 
     if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_UID:-}" ] && [ -n "${TARGET_GID:-}" ]; then
         chown -h "$TARGET_UID:$TARGET_GID" "$bin_dir"/*.sh "$bin_dir/sorter.py" 2>/dev/null || true
+    fi
+
+    # When running as root (e.g., NAS root shell), also update any stale shadowing copies in root/system PATH dirs
+    if [ "$(id -u)" -eq 0 ]; then
+        local real_script_dir real_bin_dir extra_dir real_extra name target_s cand raw_tgt
+        real_script_dir="$(resolve_real_path "$script_dir")"
+        real_bin_dir="$(resolve_real_path "$bin_dir")"
+        local -a all_pairs=()
+        for s in "${scripts[@]}"; do
+            all_pairs+=("$s:$s")
+        done
+        all_pairs+=(
+            "get_media.sh:get_movie.sh"
+            "import_media.sh:initial-import.sh"
+            "docker-reinstall.sh:jellyfin-docker-setup.sh"
+            "setup.sh:install.sh"
+        )
+        local pair
+        for extra_dir in "/usr/local/bin" "/root/.local/bin"; do
+            [ -d "$extra_dir" ] || continue
+            real_extra="$(resolve_real_path "$extra_dir")"
+            if [ "$real_extra" = "$real_script_dir" ] || [ "$real_extra" = "$real_bin_dir" ]; then
+                continue
+            fi
+            for pair in "${all_pairs[@]}"; do
+                name="${pair%%:*}"
+                target_s="${pair#*:}"
+                src="$script_dir/$target_s"
+                [ -f "$src" ] || continue
+                cand="$extra_dir/$name"
+                [ -L "$cand" ] || [ -f "$cand" ] || continue
+                real_src="$(resolve_real_path "$src")"
+                if [ -L "$cand" ]; then
+                    if [ "$(resolve_real_path "$cand")" != "$real_src" ]; then
+                        if [ "$name" = "install.sh" ] || [ "$name" = "setup.sh" ]; then
+                            raw_tgt="$(readlink "$cand" 2>/dev/null || true)"
+                            if ! printf '%s' "$raw_tgt" | grep -qi 'jellyfin-reel-sort' && \
+                               ! grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
+                                continue
+                            fi
+                        fi
+                        ln -sf "$src" "$cand" 2>/dev/null || true
+                    fi
+                elif [ -f "$cand" ]; then
+                    if grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
+                        ln -sf "$src" "$cand" 2>/dev/null || true
+                    fi
+                fi
+            done
+        done
     fi
 }
 
