@@ -87,243 +87,120 @@ Once installed, these easy commands are available to use from anywhere on your s
 | 📦 `initial-import.sh` | **The Organizer:** Guided TUI wizard to sort & hardlink existing downloads into Jellyfin (`--fast`, `--with-subs`, `--dry-run`, `--yes`). |
 | 🗑️ `delete.sh` | **The Magic Janitor:** Split-pane TUI with ASCII art, tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`), exact inode matching, Season/Episode drill-down, live filter, disk bar, and `--dry-run`! |
 | 🐳 `jellyfin-docker-setup.sh` | **The Installer:** Guided TUI to setup or repair a Jellyfin container with Intel QuickSync & real NAS paths. |
-| ⚙️ `install.sh` (`setup.sh`) | **The Setup Wizard:** Zero-downtime TUI setup that auto-discovers mounted NAS volumes (`/volume1`, `/volume2`, etc.), existing hardlinks/symlinks, Docker mounts, and Put.io tokens. Supports `--check` read-only audit. |
+| ⚙️ `install.sh` (`setup.sh`) | **The Setup Wizard & Updater:** Zero-downtime TUI setup with `find`-based multi-volume discovery, hardlink/Docker detection, Put.io token helper, and `--check` / `--update` / `--cleanup` modes. |
 
-> 💡 **Tip:** We automatically create shortcuts in `~/.local/bin/`, so you can run `reel-sort.sh`, `delete.sh`, or `get_movie.sh` from anywhere!
+> 💡 **Tip:** Scripts are automatically symlinked into `~/.local/bin/` (and `/usr/local/bin/` when run as `root`), so you can run `reel-sort.sh`, `delete.sh`, or `get_movie.sh` from anywhere!
 
 ---
 
-## 🏃‍♂️ Fresh Installation (Start Here)
+## 🚀 Quick Start: Install & Update
 
-Run these steps once on your NAS or Linux server to get everything set up from scratch.
-
-### Step 1 — Clone the repo
+### Fresh Install (Linux / NAS)
 
 ```bash
-cd ~
 git clone https://github.com/sircharlesxx/jellyfin-reel-sort.git
 cd jellyfin-reel-sort
-```
-
-Everything lives in this folder. Future updates are just `git pull` from inside it.
-
-### Step 2 — Run the Setup Wizard (or configure `.env` manually)
-
-You can run a read-only preflight audit first (zero file changes, zero downtime):
-
-```bash
-./install.sh --check
-```
-
-Then run the guided TUI installer (`install.sh` or `setup.sh`) — on existing setups it preserves your `.env`, API keys, active Docker containers, and cron jobs automatically while creating `.bak` backups:
-
-```bash
 ./install.sh
 ```
 
-Or configure Docker `.env` manually:
+The interactive setup wizard automatically:
+- Searches all mounted volumes (`/volume1`, `/volume2`, `/mnt`, `/media`, custom drives) and user homes via `find` to suggest your existing media & upload directories
+- Detects active hardlinks, Docker Jellyfin mounts, and existing `.conf` / `.env` files
+- Finds existing Put.io / rclone configs or walks you through headless token setup (`rclone authorize "putio"`)
+- Installs Python dependencies (`guessit`, `subliminal`) safely (apt / pip / isolated venv) and creates clean `PATH` symlinks without interrupting running Docker containers or cron jobs
+
+**Optional next steps:**
+- Deploy or repair Jellyfin with Intel QuickSync: `jellyfin-docker-setup.sh`
+- Schedule automatic cloud ingest via cron (`crontab -e` or `sudo crontab -e`):
+  ```cron
+  */15 * * * * /path/to/jellyfin-reel-sort/putsync.sh >> /var/log/jellyfin-reel-sort.log 2>&1
+  ```
+
+### Updating an Existing Install
+
+**Already on the modern TUI release:**
 
 ```bash
-cp .env.example .env
-nano .env
+cd /path/to/jellyfin-reel-sort && ./install.sh --update && hash -r
 ```
 
-Fill in your values:
+**Upgrading from an older / legacy version (first-time upgrade):**
 
 ```bash
-# Find your UID and GID
-id "$USER"
-# → uid=1000(youruser) gid=1000(youruser)
+cd /path/to/jellyfin-reel-sort \
+  && git stash \
+  && git pull --ff-only \
+  && ./install.sh --cleanup \
+  && hash -r
 ```
 
-```env
-PUID=1000          # your UID from above
-PGID=1000          # your GID from above
-TZ=America/Chicago # your timezone
-```
+> 💡 Use `sudo ./install.sh --cleanup` if you originally installed scripts into `/usr/local/bin` as `root`. Old configs and stale copies shadowing `PATH` are automatically backed up to `~/.local/state/jellyfin-reel-sort/backups/` with zero downtime. If you want to review or switch volume paths afterward, run `./install.sh`.
 
-Leave the path variables as-is unless your layout differs from the defaults.
+### Setup Script Flags
 
-### Step 3 — Install the Intel QuickSync driver
-
-Required for hardware transcoding. Skip if you don't have an Intel CPU/iGPU.
-
-```bash
-sudo apt install intel-media-va-driver-non-free
-
-# Confirm the render device exists
-ls -la /dev/dri/
-# You should see: renderD128
-```
-
-### Step 4 — Start Jellyfin
-
-```bash
-docker compose up -d
-```
-
-Jellyfin is now running. Open **http://\<your-nas-ip\>:8096** in a browser.
-
-### Step 5 — Complete the Jellyfin setup wizard
-
-When the wizard asks to add media libraries, use these paths:
-
-| Library | Path to add |
-|:---|:---|
-| Movies | `/media/Movies` |
-| TV Shows | `/media/Shows` |
-
-### Step 6 — Enable Intel QuickSync in Jellyfin
-
-Go to **Dashboard → Playback → Transcoding**:
-- Hardware acceleration: **Video Acceleration API (VAAPI)**
-- VAApi Device: `/dev/dri/renderD128`
-- ✅ Check "Enable hardware encoding"
-- Save
-
-### Step 7 — Set up the auto-sync cron job
-
-This runs the cloud sync every 5 minutes automatically. Run as root:
-
-```bash
-sudo crontab -e
-```
-
-Add this line at the bottom:
-
-```cron
-*/5 * * * * /path/to/jellyfin-reel-sort/putsync.sh >/dev/null 2>&1
-```
-
-### Step 8 — Configure rclone for your cloud storage
-
-```bash
-rclone config
-```
-
-Follow the prompts to connect your cloud remote. The default remote name expected by this project is `put.io` — if yours is different, add `REMOTE_NAME=yourremotename` to your config file at `~/.config/jellyfin-reel-sort.conf`.
-
-### Step 9 — Grab your Jellyfin API key (optional but recommended)
-
-An API key allows the sync script to automatically trigger a Jellyfin library scan after each download.
-
-1. Go to **Dashboard → API Keys** → **+**
-2. Name it anything (e.g. `putsync`)
-3. Copy the key and add it to `~/.config/jellyfin-reel-sort.conf`:
-
-```bash
-echo 'JELLYFIN_API_KEY="your-key-here"' >> ~/.config/jellyfin-reel-sort.conf
-```
-
-### Updating in the future
-
-To pull the latest updates, automatically back up any old local edits, and clean up stale/shadowing copies in `PATH`:
-
-```bash
-cd ~/jellyfin-reel-sort
-./install.sh --update
-```
-
-Or to refresh symlinks and clean up any old copies shadowing `PATH` without pulling:
-
-```bash
-./install.sh --cleanup
-```
-
-You can also still update manually via `git pull`, or audit your setup read-only with `./install.sh --check`.
+| Command | What it does |
+| :--- | :--- |
+| `./install.sh` | Guided zero-downtime TUI setup wizard (safe to re-run anytime) |
+| `./install.sh --check` | Read-only preflight audit of volumes, hardlinks, Docker, cron, rclone, and `PATH` links |
+| `./install.sh --update` | Backs up local script edits, pulls latest `main`, and runs `--cleanup` |
+| `./install.sh --cleanup` | Backs up & replaces stale/shadowing Reel Sort copies across `$PATH` with fresh repo symlinks |
+| `./install.sh -y` | Non-interactive update preserving existing/auto-detected configuration |
 
 ---
 
-## 🐳 Docker Compose Setup (Recommended)
+## 🐳 Optional: Docker & Intel QuickSync Setup
 
-The included [`docker-compose.yml`](docker-compose.yml) starts a fully configured Jellyfin server with Intel QuickSync hardware transcoding.
-
-### 1. Set your environment
+The easiest way to deploy or repair Jellyfin with Intel QuickSync is the interactive TUI wizard:
 
 ```bash
-cd jellyfin-reel-sort
-cp .env.example .env
-nano .env
+jellyfin-docker-setup.sh
 ```
 
-Fill in your user's UID, GID, and timezone:
+Or deploy manually with the included [`docker-compose.yml`](docker-compose.yml):
 
-```bash
-# Find your UID and GID
-id "$USER"
-# → uid=1000(youruser) gid=1000(youruser) ...
-```
+1. **Create `.env` and set your UID, GID, and timezone (`id "$USER"`):**
+   ```bash
+   cd jellyfin-reel-sort && cp .env.example .env && nano .env
+   ```
+   ```env
+   PUID=1000
+   PGID=1000
+   TZ=America/Chicago
+   ```
+2. **Install Intel QuickSync VAAPI drivers (skip if you don't have an Intel iGPU):**
+   ```bash
+   sudo apt install intel-media-va-driver-non-free
+   ls -la /dev/dri/   # confirm renderD128 exists
+   ```
+3. **Start Jellyfin and add libraries at `http://<your-nas-ip>:8096`:**
+   ```bash
+   docker compose up -d
+   ```
+   | Library | Container Path |
+   | :--- | :--- |
+   | Movies | `/media/Movies` |
+   | TV Shows | `/media/Shows` |
+4. **Enable QuickSync in Jellyfin:** **Dashboard → Playback → Transcoding** → **VAAPI**, Device `/dev/dri/renderD128`, check **Enable hardware encoding**.
 
-### 2. Install the Intel QuickSync VAAPI driver on the host
-
-Without this, Jellyfin cannot use the GPU for transcoding:
-
-```bash
-# Ubuntu / Debian
-sudo apt install intel-media-va-driver-non-free
-
-# Verify the render device exists
-ls -la /dev/dri/
-# → You should see renderD128 (and card0)
-```
-
-### 3. Start Jellyfin
-
-```bash
-docker compose up -d
-```
-
-Open **http://\<your-nas-ip\>:8096** and follow the setup wizard.
-
-### 4. Add your media libraries
-
-When prompted to add libraries, use these container-internal paths:
-
-| Library type | Path |
-|:---|:---|
-| TV Shows | `/media/Shows` |
-| Movies | `/media/Movies` |
-
-### 5. Enable Intel QuickSync in Jellyfin
-
-Go to **Dashboard → Playback → Transcoding**:
-
-- Hardware acceleration: **Video Acceleration API (VAAPI)**
-- VAApi Device: `/dev/dri/renderD128`
-- ✅ Enable hardware encoding
-
-### Directory layout expected by Docker Compose
+<details>
+<summary>Expected host layout & render group troubleshooting</summary>
 
 ```text
-~/media/                    ← mounted as /media (read-write inside container for subtitle plugins)
+~/media/                    ← mounted as /media
   ├── Movies/
-  │     └── My Movie (2024)/
   └── Shows/
-        └── My Show/
 
 ~/Jellyfin/
-  ├── config/               ← Jellyfin database & settings (persistent)
-  ├── cache/                ← Thumbnails & transcode cache (safe to delete)
+  ├── config/               ← Jellyfin database & settings
+  ├── cache/                ← Thumbnails & transcode cache
   └── downloads/            ← Raw cloud downloads (sorter.py hardlinks to ~/media)
 ```
 
-> **Why `~/media` and `~/Jellyfin/downloads` must stay on the same partition:**
-> Hardlinks work at the filesystem block level. The sorter.py script creates a hardlink from a file in `downloads/` into `media/` — which means both paths point to the **same physical data on disk** with zero duplication. If they were on different partitions, hardlinks would be impossible and you'd need 2× disk space.
+> Both `~/media` and `~/Jellyfin/downloads` must reside on the **same filesystem/volume** so `sorter.py` can create zero-space hardlinks. On Synology/UGREEN NAS systems, pass real volume paths (e.g. `/volume1/home/youruser/...`) in `.env` — `./install.sh` resolves these automatically.
 
-### Render group permission errors?
+If Jellyfin logs permission errors on `/dev/dri/renderD128`, check its GID (`stat -c %g /dev/dri/renderD128`) and set `RENDER_GID` in `.env` (or `group_add` in `docker-compose.yml`).
 
-If Jellyfin logs `Permission denied opening /dev/dri/renderD128`, find your render group GID and set it explicitly:
-
-```bash
-stat -c %g /dev/dri/renderD128
-# → e.g. 105
-```
-
-Edit `docker-compose.yml` and change:
-```yaml
-group_add:
-  - "105"   # replace "render" with your actual GID
-```
+</details>
 
 ---
 
