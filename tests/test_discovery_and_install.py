@@ -502,6 +502,93 @@ class TestDiscoveryAndInstall(unittest.TestCase):
         self.assertEqual(proc_hub.returncode, 0, msg=proc_hub.stderr)
         self.assertIn("--update", proc_hub.stdout)
 
+    def test_update_sh_piped_via_stdin_backs_up_all_modified_files_and_updates(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+
+        bare_repo = os.path.join(self.tmp, "origin.git")
+        seed_clone = os.path.join(self.tmp, "seed")
+        user_clone = os.path.join(self.tmp, "user_clone")
+        fake_home = os.path.join(self.tmp, "home", "nasuser")
+        os.makedirs(fake_home, exist_ok=True)
+
+        git_env = {
+            **os.environ,
+            "HOME": fake_home,
+            "TARGET_USER": "nasuser",
+            "TARGET_HOME": fake_home,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        subprocess.run(["git", "init", "--bare", bare_repo], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "clone", bare_repo, seed_clone], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "checkout", "-B", "main"], check=True, capture_output=True, env=git_env)
+
+        for fname, content in (
+            ("delete.sh", "#!/bin/bash\necho v1\n"),
+            ("sorter.py", "# sorter v1\n"),
+            ("putsync.sh", "#!/bin/bash\necho sync1\n"),
+            ("docker-compose.yml", "services:\n  jellyfin:\n    image: v1\n"),
+        ):
+            fpath = os.path.join(seed_clone, fname)
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(content)
+            if fname.endswith((".sh", ".py")):
+                os.chmod(fpath, 0o755)
+
+        subprocess.run(["git", "-C", seed_clone, "add", "."], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "commit", "-m", "v1"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "push", "-u", "origin", "main"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", bare_repo, "symbolic-ref", "HEAD", "refs/heads/main"], check=True, capture_output=True, env=git_env)
+
+        subprocess.run(["git", "clone", bare_repo, user_clone], check=True, capture_output=True, env=git_env)
+
+        # Advance upstream to v2
+        with open(os.path.join(seed_clone, "delete.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho v2_tui\n")
+        with open(os.path.join(seed_clone, "docker-compose.yml"), "w", encoding="utf-8") as f:
+            f.write("services:\n  jellyfin:\n    image: v2\n")
+        subprocess.run(["git", "-C", seed_clone, "commit", "-am", "v2"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "push"], check=True, capture_output=True, env=git_env)
+
+        # User has local edits in delete.sh + docker-compose.yml AND an untracked .env
+        with open(os.path.join(user_clone, "delete.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho local_del_edit\n")
+        with open(os.path.join(user_clone, "docker-compose.yml"), "w", encoding="utf-8") as f:
+            f.write("services:\n  jellyfin:\n    image: local_edit\n")
+        dotenv_path = os.path.join(user_clone, ".env")
+        with open(dotenv_path, "w", encoding="utf-8") as f:
+            f.write("PUID=1000\n")
+
+        with open(os.path.join(REPO_ROOT, "update.sh"), "r", encoding="utf-8") as uf:
+            update_sh_src = uf.read()
+
+        proc = subprocess.run(
+            ["bash", "-s", "--", "--dir", user_clone, "--no-cleanup"],
+            input=update_sh_src,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("Updated:", proc.stdout)
+
+        backup_dir = os.path.join(fake_home, ".local", "state", "jellyfin-reel-sort", "backups")
+        bak_files = sorted(os.listdir(backup_dir))
+        self.assertTrue(any(f.startswith("delete.sh.bak.") for f in bak_files), msg=bak_files)
+        self.assertTrue(any(f.startswith("docker-compose.yml.bak.") for f in bak_files), msg=bak_files)
+
+        with open(os.path.join(user_clone, "delete.sh"), "r", encoding="utf-8") as df:
+            self.assertIn("v2_tui", df.read())
+        with open(os.path.join(user_clone, "docker-compose.yml"), "r", encoding="utf-8") as dc:
+            self.assertIn("image: v2", dc.read())
+        with open(dotenv_path, "r", encoding="utf-8") as ef:
+            self.assertEqual(ef.read(), "PUID=1000\n")
+        self.assertEqual(inspect_git_repo(user_clone).modified_scripts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

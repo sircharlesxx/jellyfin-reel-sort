@@ -82,11 +82,11 @@ Once installed, these easy commands are available to use from anywhere on your s
 | Command | What it does |
 | :--- | :--- |
 | 🎛️ `reel-sort.sh` | **The Control Dashboard:** Modern TUI hub with live Jellyfin/disk status, logs, built-in updater, and launcher for every tool! Supports `--update` from anywhere. |
-| 🔄 `reel-update.sh` (`update.sh`) | **The 1-Command Updater:** Backs up local edits, runs `git pull --ff-only`, and refreshes `PATH` symlinks from any directory. |
+| 🔄 `reel-update.sh` (`update.sh`) | **The 1-Command Updater:** Works from anywhere or via `curl \| bash` — backs up local edits, pulls latest, and cleans up `PATH` links. |
 | ⚡ `putsync.sh` | **The Auto-Sync:** Checks the cloud, downloads new stuff, sorts it, and tells Jellyfin. Supports `--skip-warmup`, `--dry-run`, `--status`. |
 | 🎯 `get_movie.sh` | **The Quick Grab:** Interactive TUI to browse/search your cloud remote, queue multiple files, pick stream concurrency, and download now. |
 | 📦 `initial-import.sh` | **The Organizer:** Guided TUI wizard to sort & hardlink existing downloads into Jellyfin (`--fast`, `--with-subs`, `--dry-run`, `--yes`). |
-| 🗑️ `delete.sh` | **The Magic Janitor:** Split-pane TUI with ASCII art, tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`), exact inode matching, Season/Episode drill-down, live filter, disk bar, and `--dry-run`! |
+| 🗑️ `delete.sh` | **The Magic Janitor:** Split-pane TUI with ASCII art, tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`), exact inode matching, duplicate auto-protection + `[u]` Dedupe, Season/Episode drill-down, live filter, disk bar, and `--dry-run`! |
 | 🐳 `jellyfin-docker-setup.sh` | **The Installer:** Guided TUI to setup or repair a Jellyfin container with Intel QuickSync & real NAS paths. |
 | ⚙️ `install.sh` (`setup.sh`) | **The Setup Wizard & Updater:** Zero-downtime TUI setup with `find`-based multi-volume discovery, hardlink/Docker detection, Put.io token helper, and `--check` / `--update` / `--cleanup` modes. |
 
@@ -96,12 +96,15 @@ Once installed, these easy commands are available to use from anywhere on your s
 
 ## 🚀 Quick Start: Install & Update
 
-### Fresh Install (Linux / NAS)
+### Fresh Install (1 Command)
 
 ```bash
-git clone https://github.com/sircharlesxx/jellyfin-reel-sort.git
-cd jellyfin-reel-sort
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/sircharlesxx/jellyfin-reel-sort/main/update.sh | bash
+```
+
+*Prefer to clone manually?*
+```bash
+git clone https://github.com/sircharlesxx/jellyfin-reel-sort.git && cd jellyfin-reel-sort && ./install.sh
 ```
 
 The interactive setup wizard automatically:
@@ -117,29 +120,22 @@ The interactive setup wizard automatically:
   */15 * * * * /path/to/jellyfin-reel-sort/putsync.sh >> /var/log/jellyfin-reel-sort.log 2>&1
   ```
 
-### Updating an Existing Install
+### Updating (1 Command for Everyone)
 
-**Already on the modern TUI release (run from anywhere):**
-
-```bash
-reel-sort.sh --update && hash -r
-# or:
-reel-update.sh && hash -r
-```
-
-*(You can also select **Update Jellyfin Reel Sort** right inside the `reel-sort.sh` dashboard!)*
-
-**Upgrading from an older / legacy version (first-time upgrade):**
+**Already on a recent version (run from anywhere):**
 
 ```bash
-cd /path/to/jellyfin-reel-sort \
-  && git stash \
-  && git pull --ff-only \
-  && ./install.sh --cleanup \
-  && hash -r
+reel-update.sh
+```
+*(Or run `reel-sort.sh --update`, or pick **`8) Update Jellyfin Reel Sort`** inside the `reel-sort.sh` dashboard.)*
+
+**Upgrading from an older / legacy version** *(auto-finds your install anywhere on your system, backs up local edits, pulls latest, and replaces stale `PATH` copies)*:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sircharlesxx/jellyfin-reel-sort/main/update.sh | bash
 ```
 
-> 💡 Use `sudo ./install.sh --cleanup` if you originally installed scripts into `/usr/local/bin` as `root`. Old configs and stale copies shadowing `PATH` are automatically backed up to `~/.local/state/jellyfin-reel-sort/backups/` with zero downtime. If you want to review or switch volume paths afterward, run `./install.sh`.
+> 💡 **Zero-downtime guarantee:** Existing `.env`, configs, Docker containers, and cron jobs are untouched, and any modified files or stale copies are backed up in `~/.local/state/jellyfin-reel-sort/backups/`. *(If you run `update.sh` via `curl | bash` from an already-open shell that previously ran `delete.sh`, run `hash -r` once.)*
 
 ### Setup Script Flags
 
@@ -147,7 +143,7 @@ cd /path/to/jellyfin-reel-sort \
 | :--- | :--- |
 | `./install.sh` | Guided zero-downtime TUI setup wizard (safe to re-run anytime) |
 | `./install.sh --check` | Read-only preflight audit of volumes, hardlinks, Docker, cron, rclone, and `PATH` links |
-| `./install.sh --update` | Backs up local script edits, pulls latest `main`, and runs `--cleanup` |
+| `./install.sh --update` | Backs up all locally modified tracked files, pulls latest `main`, and runs `--cleanup` |
 | `./install.sh --cleanup` | Backs up & replaces stale/shadowing Reel Sort copies across `$PATH` with fresh repo symlinks |
 | `./install.sh -y` | Non-interactive update preserving existing/auto-detected configuration |
 

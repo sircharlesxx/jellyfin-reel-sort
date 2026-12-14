@@ -93,23 +93,21 @@ self_update_repo() {
         fi
         rel="${rel#\"}"
         rel="${rel%\"}"
-        case "$rel" in
-            *.sh|*.py)
-                [ -f "$repo_dir/$rel" ] && modified_files+=("$rel")
-                ;;
-        esac
+        [ -n "$rel" ] && modified_files+=("$rel")
     done < <(git -c safe.directory="$repo_dir" -C "$repo_dir" status --porcelain --untracked-files=no 2>/dev/null || true)
 
     if [ "${#modified_files[@]}" -gt 0 ]; then
         local ts safe_name bak_dest
         ts="$(date '+%Y%m%d_%H%M%S')"
         mkdir -p "$backup_dir"
-        echo "[*] Backing up ${#modified_files[@]} locally modified script(s) to $backup_dir..."
+        echo "[*] Backing up ${#modified_files[@]} locally modified tracked file(s) to $backup_dir..."
         for rel in "${modified_files[@]}"; do
-            safe_name="${rel//\//_}"
-            bak_dest="$backup_dir/${safe_name}.bak.${ts}"
-            cp -p "$repo_dir/$rel" "$bak_dest"
-            echo "    Saved: $bak_dest"
+            if [ -f "$repo_dir/$rel" ]; then
+                safe_name="${rel//\//_}"
+                bak_dest="$backup_dir/${safe_name}.bak.${ts}"
+                cp -p "$repo_dir/$rel" "$bak_dest"
+                echo "    Saved: $bak_dest"
+            fi
         done
         if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_UID:-}" ] && [ -n "${TARGET_GID:-}" ]; then
             chown -R "$TARGET_UID:$TARGET_GID" "$backup_dir" 2>/dev/null || true
@@ -121,11 +119,18 @@ self_update_repo() {
     before_sha="$(git -c safe.directory="$repo_dir" -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || true)"
 
     echo "[+] Pulling latest updates (git pull --ff-only)..."
-    git -c safe.directory="$repo_dir" -C "$repo_dir" pull --ff-only
+    if ! git -c safe.directory="$repo_dir" -C "$repo_dir" pull --ff-only; then
+        echo "[-] Could not fast-forward automatically (your local branch may have custom commits)." >&2
+        echo "    To inspect local commits: git -C \"$repo_dir\" log origin/main..HEAD --oneline" >&2
+        return 1
+    fi
 
     after_sha="$(git -c safe.directory="$repo_dir" -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || true)"
     after_msg="$(git -c safe.directory="$repo_dir" -C "$repo_dir" log -n 1 --pretty='%s' 2>/dev/null || true)"
-    chmod +x "$repo_dir"/*.sh "$repo_dir/sorter.py" 2>/dev/null || true
+    local _f
+    for _f in "$repo_dir"/*.sh "$repo_dir/sorter.py"; do
+        [ -f "$_f" ] && [ ! -x "$_f" ] && chmod +x "$_f" 2>/dev/null || true
+    done
     if [ -n "$before_sha" ] && [ -n "$after_sha" ] && [ "$before_sha" != "$after_sha" ]; then
         echo "[+] Updated: ${before_sha} -> ${after_sha} (${after_msg})"
     elif [ -n "$after_sha" ]; then

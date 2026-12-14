@@ -994,7 +994,7 @@ def inspect_git_repo(script_dir: str) -> GitRepoStatus:
                 if " -> " in rel:
                     rel = rel.split(" -> ", 1)[1].strip()
                 rel = rel.strip('"')
-                if rel.endswith((".sh", ".py")):
+                if rel:
                     modified.append(rel)
     except Exception:
         pass
