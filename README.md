@@ -217,12 +217,20 @@ echo 'JELLYFIN_API_KEY="your-key-here"' >> ~/.config/jellyfin-reel-sort.conf
 
 ### Updating in the future
 
+To pull the latest updates, automatically back up any old local edits, and clean up stale/shadowing copies in `PATH`:
+
 ```bash
 cd ~/jellyfin-reel-sort
-git pull
+./install.sh --update
 ```
 
-That's it. The cron always runs directly from this folder so updates take effect immediately.
+Or to refresh symlinks and clean up any old copies shadowing `PATH` without pulling:
+
+```bash
+./install.sh --cleanup
+```
+
+You can also still update manually via `git pull`, or audit your setup read-only with `./install.sh --check`.
 
 ---
 

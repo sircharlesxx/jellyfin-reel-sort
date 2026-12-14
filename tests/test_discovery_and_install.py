@@ -12,19 +12,24 @@ import unittest
 
 from lib.config import load_config, parse_shell_kv_file
 from lib.discovery import (
+    MountedVolume,
     SymlinkInfo,
+    backup_and_update_git_repo,
+    cleanup_stale_installations,
     detect_existing_hardlinks,
     detect_existing_symlinks,
     discover_mounted_volumes,
     discover_rclone_configs,
     extract_putio_access_token,
     format_preflight_report,
+    inspect_git_repo,
     run_preflight_audit,
     scan_for_media_directories,
     write_rclone_putio_remote,
 )
 import sorter
 from tui import install_tui
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -296,6 +301,191 @@ class TestDiscoveryAndInstall(unittest.TestCase):
         self.assertFalse(os.path.islink(unrelated_install))
         with open(unrelated_install, "r", encoding="utf-8") as f:
             self.assertIn("echo unrelated", f.read())
+
+    def test_find_based_scan_discovers_arbitrary_mount_and_target_home(self) -> None:
+        custom_hdd = os.path.join(self.tmp, "custom_hdd")
+        cinema = os.path.join(custom_hdd, "cinema")
+        ingest = os.path.join(custom_hdd, "ingest")
+        fake_home = os.path.join(self.tmp, "home", "alice")
+        home_media = os.path.join(fake_home, "MyMedia")
+        os.makedirs(os.path.join(cinema, "Movies"), exist_ok=True)
+        os.makedirs(os.path.join(cinema, "Shows"), exist_ok=True)
+        os.makedirs(ingest, exist_ok=True)
+        os.makedirs(os.path.join(home_media, "Shows"), exist_ok=True)
+
+        fake_vol = MountedVolume(
+            mount_point=custom_hdd,
+            device="/dev/sdz1",
+            fstype="ext4",
+            st_dev=9999,
+            total=10**12,
+            used=10**11,
+            free=9 * 10**11,
+            percent=10.0,
+            is_nas_volume=False,
+        )
+        with (
+            mock.patch("lib.discovery.discover_mounted_volumes", return_value=[fake_vol]),
+            mock.patch("lib.discovery.glob.glob", return_value=[]),
+        ):
+            media_cands, dl_cands, _ = scan_for_media_directories(
+                search_roots=None,
+                max_depth=4,
+                target_home=fake_home,
+            )
+
+        media_paths = {os.path.realpath(d.path) for d in media_cands}
+        dl_paths = {os.path.realpath(d.path) for d in dl_cands}
+        self.assertIn(os.path.realpath(cinema), media_paths)
+        self.assertIn(os.path.realpath(home_media), media_paths)
+        self.assertIn(os.path.realpath(ingest), dl_paths)
+
+    def test_cleanup_stale_installations_backs_up_and_replaces_and_links_system_bin(self) -> None:
+        fake_home = os.path.join(self.tmp, "home", "nasuser")
+        local_bin = os.path.join(fake_home, ".local", "bin")
+        shadow_bin = os.path.join(self.tmp, "shadow_bin")
+        sys_bin = os.path.join(self.tmp, "usr_local_bin")
+        backup_dir = os.path.join(fake_home, ".local", "state", "jellyfin-reel-sort", "backups")
+        for d in (local_bin, shadow_bin, sys_bin):
+            os.makedirs(d, exist_ok=True)
+
+        stale_del = os.path.join(shadow_bin, "delete.sh")
+        with open(stale_del, "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\n# legacy\necho 'Jellyfin Reel Sort — Media Cleanup Tool'\n")
+
+        broken_sync = os.path.join(shadow_bin, "putsync.sh")
+        os.symlink("/old/clone/putsync.sh", broken_sync)
+
+        unrelated_install = os.path.join(shadow_bin, "install.sh")
+        with open(unrelated_install, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho keep-me\n")
+
+        res = cleanup_stale_installations(
+            target_home=fake_home,
+            script_dir=REPO_ROOT,
+            install_dir=local_bin,
+            backup_dir=backup_dir,
+            shadow_dirs=[shadow_bin],
+            system_bin_dir=sys_bin,
+            include_env_path=False,
+        )
+
+        self.assertEqual(len(res.backed_up), 1)
+        self.assertTrue(res.backed_up[0].startswith(backup_dir + os.sep))
+        self.assertTrue(os.path.isfile(res.backed_up[0]))
+        with open(res.backed_up[0], "r", encoding="utf-8") as bf:
+            self.assertIn("Media Cleanup Tool", bf.read())
+        self.assertEqual([n for n in os.listdir(shadow_bin) if ".bak" in n], [])
+
+        self.assertTrue(os.path.islink(stale_del))
+        self.assertEqual(os.path.realpath(stale_del), os.path.realpath(os.path.join(REPO_ROOT, "delete.sh")))
+        self.assertTrue(os.path.islink(broken_sync))
+        self.assertEqual(os.path.realpath(broken_sync), os.path.realpath(os.path.join(REPO_ROOT, "putsync.sh")))
+        self.assertFalse(os.path.islink(unrelated_install))
+        with open(unrelated_install, "r", encoding="utf-8") as uf:
+            self.assertIn("echo keep-me", uf.read())
+
+        self.assertTrue(os.path.islink(os.path.join(sys_bin, "delete.sh")))
+        self.assertTrue(os.path.islink(os.path.join(sys_bin, "reel-sort.sh")))
+        self.assertTrue(os.path.islink(os.path.join(sys_bin, "putsync.sh")))
+        self.assertFalse(os.path.lexists(os.path.join(sys_bin, "install.sh")))
+        self.assertFalse(os.path.lexists(os.path.join(sys_bin, "setup.sh")))
+
+    def test_git_inspect_and_backup_update(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git not installed")
+
+        bare_repo = os.path.join(self.tmp, "origin.git")
+        seed_clone = os.path.join(self.tmp, "seed")
+        user_clone = os.path.join(self.tmp, "user_clone")
+        backup_dir = os.path.join(self.tmp, "backups")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        subprocess.run(["git", "init", "--bare", bare_repo], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "clone", bare_repo, seed_clone], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "checkout", "-B", "main"], check=True, capture_output=True, env=git_env)
+
+        with open(os.path.join(seed_clone, "delete.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho v1\n")
+        with open(os.path.join(seed_clone, "putsync.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho sync1\n")
+        subprocess.run(["git", "-C", seed_clone, "add", "."], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "commit", "-m", "v1"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "push", "-u", "origin", "main"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", bare_repo, "symbolic-ref", "HEAD", "refs/heads/main"], check=True, capture_output=True, env=git_env)
+
+        subprocess.run(["git", "clone", bare_repo, user_clone], check=True, capture_output=True, env=git_env)
+
+        # Upstream advances to v2
+        with open(os.path.join(seed_clone, "delete.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho v2_modern_tui\n")
+        subprocess.run(["git", "-C", seed_clone, "commit", "-am", "v2"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", seed_clone, "push"], check=True, capture_output=True, env=git_env)
+
+        # User has local hardcoded NAS edit in user_clone/delete.sh
+        with open(os.path.join(user_clone, "delete.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/bash\necho local_nas_edit\n")
+
+        status = inspect_git_repo(user_clone)
+        self.assertTrue(status.is_git_repo)
+        self.assertEqual(status.modified_scripts, ["delete.sh"])
+
+        ok, backed_up, msg = backup_and_update_git_repo(user_clone, backup_dir)
+        self.assertTrue(ok, msg=msg)
+        self.assertEqual(len(backed_up), 1)
+        with open(backed_up[0], "r", encoding="utf-8") as bf:
+            self.assertIn("local_nas_edit", bf.read())
+        with open(os.path.join(user_clone, "delete.sh"), "r", encoding="utf-8") as df:
+            self.assertIn("v2_modern_tui", df.read())
+        self.assertEqual(inspect_git_repo(user_clone).modified_scripts, [])
+
+    def test_common_sh_dynamic_find_fallback_without_config(self) -> None:
+        fake_home = os.path.join(self.tmp, "home", "dynuser")
+        dl_dir = os.path.join(fake_home, "downloads")
+        media_dir = os.path.join(fake_home, "media")
+        os.makedirs(dl_dir, exist_ok=True)
+        os.makedirs(os.path.join(media_dir, "Movies"), exist_ok=True)
+        os.makedirs(os.path.join(media_dir, "Shows"), exist_ok=True)
+
+        common_sh = os.path.join(REPO_ROOT, "lib", "common.sh")
+        fake_script_dir = os.path.join(self.tmp, "empty_repo")
+        os.makedirs(fake_script_dir, exist_ok=True)
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": fake_home,
+            "USER": "dynuser",
+            "TARGET_USER": "dynuser",
+            "TARGET_HOME": fake_home,
+            "TARGET_REAL_HOME": fake_home,
+            "JELLYFIN_SORT_CONFIG": "",
+        }
+        cmd = (
+            f'source "{common_sh}"; '
+            f'load_reel_config "{fake_script_dir}"; '
+            f'printf "DL=%s\\nMED=%s\\nSH=%s\\nMV=%s\\n" "$DOWNLOADS_DIR" "$MEDIA_DIR" "$SHOWS_DIR" "$MOVIES_DIR"'
+        )
+        proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        out = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines() if "=" in line)
+        self.assertEqual(out.get("DL"), dl_dir)
+        self.assertEqual(out.get("MED"), media_dir)
+        self.assertEqual(out.get("SH"), os.path.join(media_dir, "Shows"))
+        self.assertEqual(out.get("MV"), os.path.join(media_dir, "Movies"))
+
+        # Explicit env override still takes precedence over discovery
+        env_override = dict(env)
+        env_override["MEDIA_DIR"] = "/tmp/explicit_override"
+        proc2 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env_override)
+        self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+        out2 = dict(line.split("=", 1) for line in proc2.stdout.strip().splitlines() if "=" in line)
+        self.assertEqual(out2.get("MED"), "/tmp/explicit_override")
 
 
 if __name__ == "__main__":

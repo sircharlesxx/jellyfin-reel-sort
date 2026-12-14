@@ -30,22 +30,35 @@ show_help() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Interactive setup wizard & dependency installer for Jellyfin Reel Sort.
+Interactive setup wizard, path/legacy cleanup, & updater for Jellyfin Reel Sort.
 
 Options:
   --check, --audit               Run read-only preflight audit (zero changes, zero downtime)
+  --cleanup                      Scan \$PATH & bin dirs for stale/shadowing Reel Sort copies,
+                                 back them up, and replace them with fresh repo symlinks
+  --update                       Back up local script edits, fast-forward git repo, then
+                                 automatically run --cleanup across \$PATH
   -y, --yes, --non-interactive   Accept auto-detected/existing values without TUI prompts
   --no-color                     Disable ANSI color output
   -h, --help                     Show this help message
 EOF
 }
 
+DO_UPDATE=0
+NO_COLOR_FLAG=0
 TUI_ARGS=()
 for arg in "${ORIG_ARGS[@]}"; do
     case "$arg" in
         -h|--help)
             show_help
             exit 0
+            ;;
+        --update)
+            DO_UPDATE=1
+            ;;
+        --no-color)
+            NO_COLOR_FLAG=1
+            TUI_ARGS+=("$arg")
             ;;
         *)
             TUI_ARGS+=("$arg")
@@ -56,5 +69,63 @@ done
 detect_target_user "$SCRIPT_DIR"
 detect_rclone_config
 export TARGET_USER TARGET_HOME TARGET_REAL_HOME TARGET_UID TARGET_GID TARGET_GROUP RCLONE_CONFIG
+
+self_update_repo() {
+    local repo_dir="$1"
+    local backup_dir="$TARGET_HOME/.local/state/jellyfin-reel-sort/backups"
+    if [ ! -e "$repo_dir/.git" ]; then
+        echo "[!] Warning: $repo_dir is not a git clone; skipping git pull and running cleanup only."
+        return 0
+    fi
+    if ! command -v git >/dev/null 2>&1; then
+        echo "[-] Error: 'git' is required for --update." >&2
+        return 1
+    fi
+
+    echo "[+] Inspecting repository at $repo_dir..."
+    local -a modified_files=()
+    local line rel
+    while IFS= read -r line; do
+        [ "${#line}" -ge 4 ] || continue
+        rel="${line:3}"
+        if [[ "$rel" == *" -> "* ]]; then
+            rel="${rel##* -> }"
+        fi
+        rel="${rel#\"}"
+        rel="${rel%\"}"
+        case "$rel" in
+            *.sh|*.py)
+                [ -f "$repo_dir/$rel" ] && modified_files+=("$rel")
+                ;;
+        esac
+    done < <(git -c safe.directory="$repo_dir" -C "$repo_dir" status --porcelain --untracked-files=no 2>/dev/null || true)
+
+    if [ "${#modified_files[@]}" -gt 0 ]; then
+        local ts safe_name bak_dest
+        ts="$(date '+%Y%m%d_%H%M%S')"
+        mkdir -p "$backup_dir"
+        echo "[*] Backing up ${#modified_files[@]} locally modified script(s) to $backup_dir..."
+        for rel in "${modified_files[@]}"; do
+            safe_name="${rel//\//_}"
+            bak_dest="$backup_dir/${safe_name}.bak.${ts}"
+            cp -p "$repo_dir/$rel" "$bak_dest"
+            echo "    Saved: $bak_dest"
+        done
+        if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_UID:-}" ] && [ -n "${TARGET_GID:-}" ]; then
+            chown -R "$TARGET_UID:$TARGET_GID" "$backup_dir" 2>/dev/null || true
+        fi
+        git -c safe.directory="$repo_dir" -C "$repo_dir" checkout -- "${modified_files[@]}"
+    fi
+
+    echo "[+] Pulling latest updates (git pull --ff-only)..."
+    git -c safe.directory="$repo_dir" -C "$repo_dir" pull --ff-only
+}
+
+if [ "$DO_UPDATE" -eq 1 ]; then
+    self_update_repo "$SCRIPT_DIR"
+    CLEANUP_ARGS=(--cleanup)
+    [ "$NO_COLOR_FLAG" -eq 1 ] && CLEANUP_ARGS+=(--no-color)
+    exec python3 "$SCRIPT_DIR/tui/install_tui.py" "${CLEANUP_ARGS[@]}"
+fi
 
 exec python3 "$SCRIPT_DIR/tui/install_tui.py" "${TUI_ARGS[@]}"

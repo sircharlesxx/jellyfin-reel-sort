@@ -291,10 +291,17 @@ def find_config_file(explicit_path: Optional[str] = None) -> Optional[str]:
     candidates: List[Optional[str]] = [
         explicit_path,
         os.environ.get("JELLYFIN_SORT_CONFIG"),
-        os.path.expanduser("~/.config/jellyfin-reel-sort.conf"),
-        "/etc/jellyfin-reel-sort.conf",
-        "/root/.config/jellyfin-reel-sort.conf",
     ]
+    for env_home in (os.environ.get("TARGET_HOME"), os.environ.get("TARGET_REAL_HOME")):
+        if env_home:
+            candidates.append(os.path.join(env_home, ".config", "jellyfin-reel-sort.conf"))
+    candidates.extend(
+        [
+            os.path.expanduser("~/.config/jellyfin-reel-sort.conf"),
+            "/etc/jellyfin-reel-sort.conf",
+            "/root/.config/jellyfin-reel-sort.conf",
+        ]
+    )
     for h in sorted(glob.glob("/home/*/.config/jellyfin-reel-sort.conf")):
         candidates.append(h)
     for h in sorted(glob.glob("/volume*/home/*/.config/jellyfin-reel-sort.conf")):
@@ -333,6 +340,9 @@ def find_subfolder_ci(parent_dir: str, target_name: str) -> Optional[str]:
 
 
 def _default_real_home() -> str:
+    for env_home in (os.environ.get("TARGET_REAL_HOME"), os.environ.get("TARGET_HOME")):
+        if env_home and os.path.exists(env_home):
+            return os.path.realpath(env_home)
     home = os.path.expanduser("~")
     if home and os.path.exists(home):
         return os.path.realpath(home)

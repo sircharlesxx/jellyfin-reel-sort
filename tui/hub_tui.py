@@ -56,16 +56,22 @@ def _read_lock_status(lock_file: str) -> Tuple[bool, str]:
 def _resolve_log_path(cfg: ReelConfig) -> str:
     if cfg.log_file and os.path.isfile(cfg.log_file):
         return cfg.log_file
-    candidates = [
-        cfg.log_file,
-        "/var/log/jellyfin-reel-sort.log",
-        os.path.expanduser("~/.local/state/jellyfin-reel-sort/sync.log"),
-        os.path.expanduser("~/Jellyfin/sync.log"),
-    ]
+    candidates: List[Optional[str]] = [cfg.log_file, "/var/log/jellyfin-reel-sort.log"]
+    for env_home in (os.environ.get("TARGET_HOME"), os.environ.get("TARGET_REAL_HOME")):
+        if env_home:
+            candidates.append(os.path.join(env_home, ".local", "state", "jellyfin-reel-sort", "sync.log"))
+            candidates.append(os.path.join(env_home, "Jellyfin", "sync.log"))
+    candidates.extend(
+        [
+            os.path.expanduser("~/.local/state/jellyfin-reel-sort/sync.log"),
+            os.path.expanduser("~/Jellyfin/sync.log"),
+        ]
+    )
     for c in candidates:
         if c and os.path.isfile(c):
             return c
-    return cfg.log_file or os.path.expanduser("~/.local/state/jellyfin-reel-sort/sync.log")
+    default_home = os.environ.get("TARGET_HOME") or os.path.expanduser("~")
+    return cfg.log_file or os.path.join(default_home, ".local", "state", "jellyfin-reel-sort", "sync.log")
 
 
 def _view_log_modal(screen: TerminalScreen, log_path: str, theme: Theme) -> None:

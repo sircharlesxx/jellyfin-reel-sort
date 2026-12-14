@@ -25,13 +25,17 @@ from lib.config import (
     save_config,
 )
 from lib.discovery import (
+    CleanupResult,
+    GitRepoStatus,
     PreflightReport,
     RcloneRemoteInfo,
+    backup_and_update_git_repo,
+    cleanup_stale_installations,
     detect_existing_hardlinks,
     discover_rclone_configs,
     extract_putio_access_token,
     format_preflight_report,
-    is_reel_sort_script,
+    inspect_git_repo,
     run_preflight_audit,
     scan_for_media_directories,
     verify_putio_token,
@@ -164,10 +168,96 @@ def _resolve_default_log_file(existing_conf: Dict[str, str], state_dir: str) -> 
     return os.path.join(state_dir, "sync.log")
 
 
+_INSTALL_SCRIPTS = (
+    "putsync.sh",
+    "get_movie.sh",
+    "sorter.py",
+    "delete.sh",
+    "initial-import.sh",
+    "jellyfin-docker-setup.sh",
+    "reel-sort.sh",
+    "install.sh",
+)
+
+_INSTALL_ALIASES = (
+    ("get_movie.sh", "get_media.sh"),
+    ("initial-import.sh", "import_media.sh"),
+    ("jellyfin-docker-setup.sh", "docker-reinstall.sh"),
+    ("install.sh", "setup.sh"),
+)
+
+
+def _ensure_install_dir_links(install_dir: str, target_uid: int, target_gid: int) -> None:
+    """Create/refresh symlinks & compatibility aliases inside install_dir (~/.local/bin)."""
+    os.makedirs(install_dir, exist_ok=True)
+    for s in _INSTALL_SCRIPTS:
+        src = os.path.join(SCRIPT_DIR, s)
+        dst = os.path.join(install_dir, s)
+        if os.path.isfile(src):
+            os.chmod(src, os.stat(src).st_mode | 0o111)
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(src, dst)
+
+    for target_s, alias_s in _INSTALL_ALIASES:
+        src = os.path.join(install_dir, target_s)
+        dst = os.path.join(install_dir, alias_s)
+        if os.path.lexists(src):
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(src, dst)
+
+    if os.geteuid() == 0:
+        for s in (*_INSTALL_SCRIPTS, *(a[1] for a in _INSTALL_ALIASES)):
+            lp = os.path.join(install_dir, s)
+            if os.path.islink(lp):
+                try:
+                    os.lchown(lp, target_uid, target_gid)
+                except OSError:
+                    pass
+
+
+def _format_cleanup_lines(
+    cleanup_res: CleanupResult,
+    git_status: Optional[GitRepoStatus] = None,
+) -> List[str]:
+    """Build concise status lines summarizing PATH cleanup, backups, and delete.sh resolution."""
+    lines: List[str] = []
+    if cleanup_res.replaced:
+        lines.append(f"Replaced {len(cleanup_res.replaced)} stale/shadowing PATH entry(s):")
+        for old_p, _ in cleanup_res.replaced[:6]:
+            lines.append(f"  - {old_p} -> symlink to repo")
+        if len(cleanup_res.replaced) > 6:
+            lines.append(f"  ... +{len(cleanup_res.replaced) - 6} more")
+    if cleanup_res.backed_up:
+        bak_dir = os.path.dirname(cleanup_res.backed_up[0])
+        lines.append(f"Backed up {len(cleanup_res.backed_up)} old file(s) to: {bak_dir}")
+    if cleanup_res.linked_system:
+        lines.append(f"Linked {len(cleanup_res.linked_system)} CLI command(s) in {os.path.dirname(cleanup_res.linked_system[0])}")
+    if cleanup_res.active_delete_path:
+        if cleanup_res.delete_points_to_repo:
+            lines.append(f"Active delete.sh verified: {cleanup_res.active_delete_path}")
+        else:
+            lines.append(f"Warning: delete.sh in PATH resolves to {cleanup_res.active_delete_path} (not repo!)")
+    if cleanup_res.unwritable:
+        lines.append(f"Warning: {len(cleanup_res.unwritable)} shadowing file(s) need root to replace:")
+        for up, _ in cleanup_res.unwritable[:4]:
+            lines.append(f"  - {up}")
+        lines.append(f"  Fix with: sudo \"{os.path.join(SCRIPT_DIR, 'install.sh')}\" --cleanup")
+    if git_status and git_status.modified_scripts:
+        lines.append(
+            f"Note: local git modifications detected ({', '.join(git_status.modified_scripts)}) — "
+            f"run ./install.sh --update to back up & pull latest"
+        )
+    if cleanup_res.replaced or cleanup_res.linked_system:
+        lines.append("Tip: run 'hash -r' in already-open shells if an old script path was cached.")
+    return lines
+
+
 def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     """
-    Apply config, directory preparation, and symlinks without touching running services.
-    Creates timestamped .bak.* backups before modifying existing config or .env files.
+    Apply config, directory preparation, symlinks, and $PATH stale-copy cleanup without touching running services.
+    Creates timestamped .bak.* backups before modifying existing config, .env, or stale script copies.
     """
     target_uid = settings["target_uid"]
     target_gid = settings["target_gid"]
@@ -180,6 +270,7 @@ def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Option
     conf_path = settings["conf_path"]
     target_home = settings["target_home"]
     state_dir = os.path.join(target_home, ".local", "state", "jellyfin-reel-sort")
+    backup_dir = os.path.join(state_dir, "backups")
 
     existing_conf = parse_shell_kv_file(conf_path)
 
@@ -241,85 +332,25 @@ def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Option
             },
         )
 
-    scripts = (
-        "putsync.sh",
-        "get_movie.sh",
-        "sorter.py",
-        "delete.sh",
-        "initial-import.sh",
-        "jellyfin-docker-setup.sh",
-        "reel-sort.sh",
-        "install.sh",
+    _ensure_install_dir_links(install_dir, target_uid, target_gid)
+
+    sys_bin = settings.get("system_bin_dir")
+    if sys_bin is None:
+        sys_bin = "/usr/local/bin" if os.geteuid() == 0 else ""
+
+    cleanup_res = cleanup_stale_installations(
+        target_home=target_home,
+        script_dir=SCRIPT_DIR,
+        install_dir=install_dir,
+        backup_dir=backup_dir,
+        shadow_dirs=settings.get("shadow_dirs"),
+        system_bin_dir=sys_bin,
+        include_env_path=settings.get("shadow_dirs") is None,
     )
-    for s in scripts:
-        src = os.path.join(SCRIPT_DIR, s)
-        dst = os.path.join(install_dir, s)
-        if os.path.isfile(src):
-            os.chmod(src, os.stat(src).st_mode | 0o111)
-            if os.path.lexists(dst):
-                os.unlink(dst)
-            os.symlink(src, dst)
-
-    aliases = (
-        ("get_movie.sh", "get_media.sh"),
-        ("initial-import.sh", "import_media.sh"),
-        ("jellyfin-docker-setup.sh", "docker-reinstall.sh"),
-        ("install.sh", "setup.sh"),
-    )
-    for target_s, alias_s in aliases:
-        src = os.path.join(install_dir, target_s)
-        dst = os.path.join(install_dir, alias_s)
-        if os.path.lexists(src):
-            if os.path.lexists(dst):
-                os.unlink(dst)
-            os.symlink(src, dst)
-
-    all_targets: Dict[str, str] = {s: os.path.join(SCRIPT_DIR, s) for s in scripts}
-    for target_s, alias_s in aliases:
-        all_targets[alias_s] = os.path.join(SCRIPT_DIR, target_s)
-
-    shadow_dirs = settings.get("shadow_dirs")
-    if shadow_dirs is None:
-        shadow_dirs = ["/usr/local/bin", "/root/.local/bin"]
-
-    real_repo = os.path.realpath(SCRIPT_DIR)
-    real_install = os.path.realpath(install_dir)
-    for sdir in shadow_dirs:
-        if not sdir or not os.path.isdir(sdir) or not os.access(sdir, os.W_OK):
-            continue
-        real_sdir = os.path.realpath(sdir)
-        if real_sdir in (real_repo, real_install):
-            continue
-        for name, repo_src in all_targets.items():
-            if not os.path.isfile(repo_src):
-                continue
-            cand = os.path.join(sdir, name)
-            if not os.path.lexists(cand):
-                continue
-            if os.path.islink(cand):
-                if os.path.realpath(cand) == os.path.realpath(repo_src):
-                    continue
-                if name in ("install.sh", "setup.sh"):
-                    try:
-                        raw_link = os.readlink(cand).lower()
-                    except OSError:
-                        raw_link = ""
-                    if "jellyfin-reel-sort" not in raw_link and not (os.path.isfile(cand) and is_reel_sort_script(cand)):
-                        continue
-                try:
-                    os.unlink(cand)
-                    os.symlink(repo_src, cand)
-                except OSError:
-                    pass
-            elif os.path.isfile(cand) and is_reel_sort_script(cand):
-                try:
-                    os.unlink(cand)
-                    os.symlink(repo_src, cand)
-                except OSError:
-                    pass
+    settings["_cleanup_result"] = cleanup_res
 
     if os.geteuid() == 0:
-        for d in (os.path.dirname(conf_path), state_dir):
+        for d in (os.path.dirname(conf_path), state_dir, backup_dir):
             if os.path.exists(d):
                 try:
                     os.chown(d, target_uid, target_gid)
@@ -329,11 +360,10 @@ def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Option
             os.chown(conf_path, target_uid, target_gid)
         except OSError:
             pass
-        for s in (*scripts, *(a[1] for a in aliases)):
-            lp = os.path.join(install_dir, s)
-            if os.path.islink(lp):
+        for bkf in cleanup_res.backed_up:
+            if os.path.exists(bkf):
                 try:
-                    os.lchown(lp, target_uid, target_gid)
+                    os.chown(bkf, target_uid, target_gid)
                 except OSError:
                     pass
 
@@ -455,8 +485,15 @@ def _pick_directory_step(
 
         if choice == scan_idx:
             def _rescan():
-                roots = [v.mount_point for v in report.volumes if v.is_nas_volume or v.mount_point == "/"]
-                m_dirs, d_dirs, j_dirs = scan_for_media_directories(search_roots=roots or None, max_depth=4, time_budget=10.0)
+                roots = [v.mount_point for v in report.volumes if v.mount_point != "/"]
+                if report.real_home and os.path.isdir(report.real_home):
+                    roots.append(report.real_home)
+                m_dirs, d_dirs, j_dirs = scan_for_media_directories(
+                    search_roots=roots or None,
+                    max_depth=4,
+                    time_budget=10.0,
+                    target_home=report.target_home,
+                )
                 hl = detect_existing_hardlinks(
                     [*(d.path for d in d_dirs), *(m.path for m in m_dirs), current_path],
                 )
@@ -735,6 +772,7 @@ def _pick_or_setup_remote(
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Jellyfin Reel Sort — Setup & Installer Wizard")
     parser.add_argument("--check", "--audit", action="store_true", help="Read-only preflight audit (zero changes)")
+    parser.add_argument("--cleanup", action="store_true", help="Clean up stale/shadowing Reel Sort copies across PATH and refresh symlinks")
     parser.add_argument("--non-interactive", "-y", "--yes", action="store_true", help="Preserve/apply defaults without TUI")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     args = parser.parse_args(argv)
@@ -745,15 +783,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     target_uid = int(os.environ.get("TARGET_UID") or os.geteuid())
     target_gid = int(os.environ.get("TARGET_GID") or os.getegid())
 
+    default_install_dir = os.path.join(target_home, ".local", "bin")
+    default_conf_path = os.path.join(target_home, ".config", "jellyfin-reel-sort.conf")
+    state_dir = os.path.join(target_home, ".local", "state", "jellyfin-reel-sort")
+    backup_dir = os.path.join(state_dir, "backups")
+
     if args.check:
         report = run_preflight_audit(target_user, target_home, SCRIPT_DIR, scan_volumes=True)
         print(format_preflight_report(report))
         return 0
 
+    if args.cleanup:
+        _ensure_install_dir_links(default_install_dir, target_uid, target_gid)
+        sys_bin = "/usr/local/bin" if os.geteuid() == 0 else ""
+        cleanup_res = cleanup_stale_installations(
+            target_home=target_home,
+            script_dir=SCRIPT_DIR,
+            install_dir=default_install_dir,
+            backup_dir=backup_dir,
+            system_bin_dir=sys_bin,
+            include_env_path=True,
+        )
+        if os.geteuid() == 0 and cleanup_res.backed_up:
+            for d in (state_dir, backup_dir):
+                if os.path.exists(d):
+                    try:
+                        os.chown(d, target_uid, target_gid)
+                    except OSError:
+                        pass
+            for bkf in cleanup_res.backed_up:
+                try:
+                    os.chown(bkf, target_uid, target_gid)
+                except OSError:
+                    pass
+        git_status = inspect_git_repo(SCRIPT_DIR)
+        print("======================================================================")
+        print("  Jellyfin Reel Sort — PATH & Legacy Script Cleanup")
+        print("======================================================================")
+        print(f"  Repo Directory:    {SCRIPT_DIR}")
+        print(f"  User Bin Links:    {default_install_dir}")
+        for line in _format_cleanup_lines(cleanup_res, git_status):
+            print(f"  {line}")
+        if not cleanup_res.replaced and not cleanup_res.unwritable:
+            print("  No stale or shadowing Reel Sort copies found in PATH.")
+        print("======================================================================")
+        return 0
+
     render_gid = detect_render_gid()
     tz_val = detect_timezone()
-    default_install_dir = os.path.join(target_home, ".local", "bin")
-    default_conf_path = os.path.join(target_home, ".config", "jellyfin-reel-sort.conf")
 
     theme = Theme(no_color=args.no_color or None)
     is_tty = os.isatty(sys.stdin.fileno()) and os.isatty(sys.stdout.fileno())
@@ -767,7 +844,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         jf_status = check_jellyfin_status(cfg.jellyfin_url)
         dotenv_exists = bool(report.dotenv_file)
 
-        settings = {
+        settings: Dict[str, Any] = {
             "target_user": target_user,
             "target_home": target_home,
             "real_home": real_home,
@@ -797,6 +874,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\n[+] Installation complete! Config saved to {conf_path}")
         if conf_bak:
             print(f"    Backup created: {conf_bak}")
+        cleanup_res = settings.get("_cleanup_result")
+        if isinstance(cleanup_res, CleanupResult):
+            for line in _format_cleanup_lines(cleanup_res, report.git_status):
+                print(f"    {line}")
         print(f"    Run '{default_install_dir}/reel-sort.sh' or '{default_install_dir}/delete.sh' to begin.")
         return 0
 
@@ -824,14 +905,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{theme.paint('Existing Config:', theme.muted)} {conf_path if report.config_file else 'None (new install)'}",
             f"{theme.paint('Docker Jellyfin:', theme.muted)} {theme.paint(report.docker_jf.status + ' (' + (report.docker_jf.media_host_path or '/media') + ')', theme.emerald) if report.docker_jf else 'Not detected'}",
             f"{theme.paint('Volumes Found:', theme.muted)}   {len(report.volumes)} mounted  |  Hardlink pairs: {len(report.hardlink_pairs)}",
-            f"{theme.paint('Symlinks / Cron:', theme.muted)} {len(report.symlinks)} symlink(s)  |  {len(report.cron_entries)} cron job(s)",
+            f"{theme.paint('Symlinks / Cron:', theme.muted)} {len(report.symlinks)} PATH link(s)  |  {len(report.cron_entries)} cron job(s)",
             f"{theme.paint('Rclone Remotes:', theme.muted)}  {', '.join(r.name for r in report.rclone_remotes) if report.rclone_remotes else 'None detected'}",
             f"{theme.paint('Active Sync:', theme.muted)}     {theme.paint('PID ' + report.active_lock_pid + ' running (safe, will not interrupt)', theme.amber) if report.active_lock_pid else theme.paint('Idle', theme.emerald)}",
         ]
         stale_entries = [s for s in report.symlinks if not s.points_to_repo]
         if stale_entries:
             diag_lines.append(
-                f"{theme.paint('PATH Warning:', theme.amber)}    {len(stale_entries)} stale/external script(s) shadowing repo (will be fixed)"
+                f"{theme.paint('PATH Warning:', theme.amber)}    {len(stale_entries)} stale/external script(s) shadowing repo (will be cleaned & backed up)"
+            )
+        if report.git_status and report.git_status.modified_scripts:
+            diag_lines.append(
+                f"{theme.paint('Git Edits:', theme.amber)}       {len(report.git_status.modified_scripts)} locally edited script(s): {', '.join(report.git_status.modified_scripts[:3])}"
             )
 
         proceed = modal_confirm(
@@ -845,6 +930,47 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if not proceed:
             return 0
+
+        if report.git_status and report.git_status.modified_scripts:
+            upd_ok = modal_confirm(
+                screen,
+                "Back Up Local Script Edits & Update Repo?",
+                [
+                    theme.paint("Detected local edits in tracked repo script(s):", theme.amber),
+                    *(f"  • {m}" for m in report.git_status.modified_scripts[:5]),
+                    "",
+                    f"Back up edited files into {backup_dir}, restore clean repo copies, and run git pull?",
+                ],
+                theme,
+                confirm_label="Back Up & Update",
+                cancel_label="Skip Git Update",
+                default_confirm=True,
+            )
+            if upd_ok:
+                res, g_err = run_with_spinner(
+                    screen,
+                    "Updating Repository",
+                    "Backing up local edits & pulling latest updates...",
+                    lambda: backup_and_update_git_repo(SCRIPT_DIR, backup_dir),
+                    theme,
+                )
+                if g_err:
+                    modal_message(screen, "Git Update Warning", [theme.paint(str(g_err), theme.amber)], theme, kind="warn")
+                else:
+                    ok_pull, baks, pull_msg = res
+                    if ok_pull:
+                        msg_lines = [theme.paint("✓ Repository updated cleanly!", theme.bold, theme.emerald), pull_msg]
+                        if baks:
+                            msg_lines.append(f"Backed up local edits to: {backup_dir}")
+                        modal_message(screen, "Repository Updated", msg_lines, theme, kind="ok")
+                    else:
+                        modal_message(
+                            screen,
+                            "Git Update Issue",
+                            [theme.paint(pull_msg, theme.amber), "Continuing wizard with current repo files."],
+                            theme,
+                            kind="warn",
+                        )
 
         downloads_dir = _pick_directory_step(
             screen,
@@ -1014,36 +1140,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not ok:
             return 0
 
-        conf_bak, env_bak = _apply_installation(
-            {
-                "target_user": target_user,
-                "target_home": target_home,
-                "real_home": real_home,
-                "target_uid": target_uid,
-                "target_gid": target_gid,
-                "downloads_dir": downloads_dir,
-                "media_dir": media_dir,
-                "shows_dir": shows_dir,
-                "movies_dir": movies_dir,
-                "cleanup_mode": cleanup_mode,
-                "archive_dir": archive_dir,
-                "download_subtitles": download_subs,
-                "subtitle_languages": sub_langs,
-                "python_bin": py_bin,
-                "remote_name": remote_name,
-                "rclone_config": rclone_conf_path,
-                "jellyfin_url": jf_status.url or cfg.jellyfin_url or "http://localhost:8096",
-                "jellyfin_api_key": jf_key.strip(),
-                "log_file": log_file,
-                "install_dir": default_install_dir,
-                "conf_path": conf_path,
-                "render_gid": render_gid,
-                "tz": tz_val,
-                "jellyfin_config": report.docker_jf.config_host_path if report.docker_jf else "",
-                "jellyfin_cache": report.docker_jf.cache_host_path if report.docker_jf else "",
-                "sync_dotenv": sync_dotenv,
-            }
-        )
+        install_settings: Dict[str, Any] = {
+            "target_user": target_user,
+            "target_home": target_home,
+            "real_home": real_home,
+            "target_uid": target_uid,
+            "target_gid": target_gid,
+            "downloads_dir": downloads_dir,
+            "media_dir": media_dir,
+            "shows_dir": shows_dir,
+            "movies_dir": movies_dir,
+            "cleanup_mode": cleanup_mode,
+            "archive_dir": archive_dir,
+            "download_subtitles": download_subs,
+            "subtitle_languages": sub_langs,
+            "python_bin": py_bin,
+            "remote_name": remote_name,
+            "rclone_config": rclone_conf_path,
+            "jellyfin_url": jf_status.url or cfg.jellyfin_url or "http://localhost:8096",
+            "jellyfin_api_key": jf_key.strip(),
+            "log_file": log_file,
+            "install_dir": default_install_dir,
+            "conf_path": conf_path,
+            "render_gid": render_gid,
+            "tz": tz_val,
+            "jellyfin_config": report.docker_jf.config_host_path if report.docker_jf else "",
+            "jellyfin_cache": report.docker_jf.cache_host_path if report.docker_jf else "",
+            "sync_dotenv": sync_dotenv,
+        }
+        conf_bak, env_bak = _apply_installation(install_settings)
 
         done_lines = [
             theme.paint("Setup Complete (Zero Downtime)!", theme.bold, theme.emerald),
@@ -1054,6 +1179,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             done_lines.append(f"Config backup: {truncate_ansi(conf_bak, 62)}")
         if env_bak:
             done_lines.append(f".env backup:   {truncate_ansi(env_bak, 62)}")
+        cleanup_res = install_settings.get("_cleanup_result")
+        if isinstance(cleanup_res, CleanupResult):
+            for cl in _format_cleanup_lines(cleanup_res):
+                done_lines.append(truncate_ansi(cl, 74))
         done_lines.extend(
             [
                 "",

@@ -223,10 +223,78 @@ load_reel_config() {
         export "${_k?}"
     done
 
+    # Dynamically search common mount points / real home with `find` when unconfigured
+    _discover_dir_with_find() {
+        local kind="$1"
+        command -v find >/dev/null 2>&1 || return 0
+        local base_h="${TARGET_REAL_HOME:-$TARGET_HOME}"
+        local -a roots=()
+        local -A seen_roots=()
+        local g rp
+        for g in "$base_h" /volume* /mnt/* /media/* /data* /srv/* /pool* /tank* /storage*; do
+            [ -d "$g" ] || continue
+            rp="$(resolve_real_path "$g")"
+            [ -n "${seen_roots[$rp]:-}" ] && continue
+            seen_roots["$rp"]=1
+            roots+=("$g")
+        done
+        [ "${#roots[@]}" -eq 0 ] && return 0
+
+        local cand best="" best_score=-1 score parent base_l
+        if [ "$kind" = "media" ]; then
+            while IFS= read -r cand; do
+                [ -n "$cand" ] && [ -d "$cand" ] || continue
+                parent="$(dirname "$cand")"
+                [ -d "$parent" ] || continue
+                score=1
+                [ -n "$base_h" ] && [[ "$parent" == "$base_h"* ]] && score=$((score + 2))
+                case "$parent" in *jellyfin*|*Jellyfin*) score=$((score + 2)) ;; esac
+                if { [ -d "$parent/Movies" ] || [ -d "$parent/movies" ]; } && \
+                   { [ -d "$parent/Shows" ] || [ -d "$parent/shows" ]; }; then
+                    score=$((score + 3))
+                fi
+                if [ "$score" -gt "$best_score" ]; then
+                    best_score="$score"
+                    best="$parent"
+                fi
+            done < <(find "${roots[@]}" -maxdepth 3 \
+                \( -name '.*' -o -name node_modules -o -name '@eaDir' -o -name '#recycle' \) -prune \
+                -o -type d \( -iname "Movies" -o -iname "Shows" -o -iname "TV Shows" -o -iname "Series" \) -print 2>/dev/null || true)
+        elif [ "$kind" = "downloads" ]; then
+            while IFS= read -r cand; do
+                [ -n "$cand" ] && [ -d "$cand" ] || continue
+                score=1
+                base_l="$(basename "$cand" | tr '[:upper:]' '[:lower:]')"
+                case "$cand" in *jellyfin*|*Jellyfin*|*putio*|*put.io*) score=$((score + 4)) ;; esac
+                [ -n "$base_h" ] && [[ "$cand" == "$base_h"* ]] && score=$((score + 2))
+                if [ "$base_l" = "upload" ] || [ "$base_l" = "uploads" ] || [ "$base_l" = "ingest" ]; then
+                    score=$((score + 2))
+                fi
+                if [ "$score" -gt "$best_score" ]; then
+                    best_score="$score"
+                    best="$cand"
+                fi
+            done < <(find "${roots[@]}" -maxdepth 3 \
+                \( -name '.*' -o -name node_modules -o -name '@eaDir' -o -name '#recycle' \) -prune \
+                -o -type d \( -iname "downloads" -o -iname "upload" -o -iname "uploads" -o -iname "ingest" \) -print 2>/dev/null || true)
+        fi
+        [ -n "$best" ] && printf '%s\n' "$best"
+        return 0
+    }
+
     # Derive normalized defaults (trailing slash stripped unless root '/')
     local base_home="${TARGET_REAL_HOME:-$TARGET_HOME}"
     JELLYFIN_BASE="${JELLYFIN_BASE:-$base_home/Jellyfin}"
     JELLYFIN_BASE="${JELLYFIN_BASE%/}"
+
+    if [ -z "${DOWNLOADS_DIR:-}" ] && [ ! -d "$JELLYFIN_BASE/downloads" ]; then
+        DOWNLOADS_DIR="$(_discover_dir_with_find downloads || true)"
+    fi
+    if [ -z "${MEDIA_DIR:-}" ] && [ -z "${MEDIA_BASE:-}" ] && [ ! -d "$JELLYFIN_BASE/media" ]; then
+        if [ -z "${SHOWS_DIR:-}" ] || [ -z "${MOVIES_DIR:-}" ]; then
+            MEDIA_DIR="$(_discover_dir_with_find media || true)"
+        fi
+    fi
 
     DOWNLOADS_DIR="${DOWNLOADS_DIR:-$JELLYFIN_BASE/downloads}"
     MEDIA_DIR="${MEDIA_DIR:-${MEDIA_BASE:-$JELLYFIN_BASE/media}}"
@@ -352,55 +420,67 @@ auto_symlink_scripts() {
         chown -h "$TARGET_UID:$TARGET_GID" "$bin_dir"/*.sh "$bin_dir/sorter.py" 2>/dev/null || true
     fi
 
-    # When running as root (e.g., NAS root shell), also update any stale shadowing copies in root/system PATH dirs
+    # Update any writable directories in $PATH (plus /usr/local/bin and /root/.local/bin when root)
+    # that contain stale shadowing Reel Sort copies or outdated symlinks.
+    local real_script_dir real_bin_dir extra_dir real_extra name target_s cand raw_tgt
+    real_script_dir="$(resolve_real_path "$script_dir")"
+    real_bin_dir="$(resolve_real_path "$bin_dir")"
+    local -a all_pairs=()
+    for s in "${scripts[@]}"; do
+        all_pairs+=("$s:$s")
+    done
+    all_pairs+=(
+        "get_media.sh:get_movie.sh"
+        "import_media.sh:initial-import.sh"
+        "docker-reinstall.sh:jellyfin-docker-setup.sh"
+        "setup.sh:install.sh"
+    )
+    local -a candidate_extra_dirs=()
+    local -A seen_extra_dirs=()
+    local pdir
+    IFS=':' read -ra _path_parts <<< "${PATH:-}"
+    for pdir in "${_path_parts[@]}"; do
+        [ -n "$pdir" ] && candidate_extra_dirs+=("$pdir")
+    done
     if [ "$(id -u)" -eq 0 ]; then
-        local real_script_dir real_bin_dir extra_dir real_extra name target_s cand raw_tgt
-        real_script_dir="$(resolve_real_path "$script_dir")"
-        real_bin_dir="$(resolve_real_path "$bin_dir")"
-        local -a all_pairs=()
-        for s in "${scripts[@]}"; do
-            all_pairs+=("$s:$s")
-        done
-        all_pairs+=(
-            "get_media.sh:get_movie.sh"
-            "import_media.sh:initial-import.sh"
-            "docker-reinstall.sh:jellyfin-docker-setup.sh"
-            "setup.sh:install.sh"
-        )
-        local pair
-        for extra_dir in "/usr/local/bin" "/root/.local/bin"; do
-            [ -d "$extra_dir" ] || continue
-            real_extra="$(resolve_real_path "$extra_dir")"
-            if [ "$real_extra" = "$real_script_dir" ] || [ "$real_extra" = "$real_bin_dir" ]; then
-                continue
-            fi
-            for pair in "${all_pairs[@]}"; do
-                name="${pair%%:*}"
-                target_s="${pair#*:}"
-                src="$script_dir/$target_s"
-                [ -f "$src" ] || continue
-                cand="$extra_dir/$name"
-                [ -L "$cand" ] || [ -f "$cand" ] || continue
-                real_src="$(resolve_real_path "$src")"
-                if [ -L "$cand" ]; then
-                    if [ "$(resolve_real_path "$cand")" != "$real_src" ]; then
-                        if [ "$name" = "install.sh" ] || [ "$name" = "setup.sh" ]; then
-                            raw_tgt="$(readlink "$cand" 2>/dev/null || true)"
-                            if ! printf '%s' "$raw_tgt" | grep -qi 'jellyfin-reel-sort' && \
-                               ! grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
-                                continue
-                            fi
-                        fi
-                        ln -sf "$src" "$cand" 2>/dev/null || true
-                    fi
-                elif [ -f "$cand" ]; then
-                    if grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
-                        ln -sf "$src" "$cand" 2>/dev/null || true
-                    fi
-                fi
-            done
-        done
+        candidate_extra_dirs+=("/usr/local/bin" "/root/.local/bin")
     fi
+
+    local pair
+    for extra_dir in "${candidate_extra_dirs[@]}"; do
+        [ -d "$extra_dir" ] && [ -w "$extra_dir" ] || continue
+        real_extra="$(resolve_real_path "$extra_dir")"
+        [ -n "${seen_extra_dirs[$real_extra]:-}" ] && continue
+        seen_extra_dirs["$real_extra"]=1
+        if [ "$real_extra" = "$real_script_dir" ] || [ "$real_extra" = "$real_bin_dir" ]; then
+            continue
+        fi
+        for pair in "${all_pairs[@]}"; do
+            name="${pair%%:*}"
+            target_s="${pair#*:}"
+            src="$script_dir/$target_s"
+            [ -f "$src" ] || continue
+            cand="$extra_dir/$name"
+            [ -L "$cand" ] || [ -f "$cand" ] || continue
+            real_src="$(resolve_real_path "$src")"
+            if [ -L "$cand" ]; then
+                if [ "$(resolve_real_path "$cand")" != "$real_src" ]; then
+                    if [ "$name" = "install.sh" ] || [ "$name" = "setup.sh" ]; then
+                        raw_tgt="$(readlink "$cand" 2>/dev/null || true)"
+                        if ! printf '%s' "$raw_tgt" | grep -qi 'jellyfin-reel-sort' && \
+                           ! grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
+                            continue
+                        fi
+                    fi
+                    ln -sf "$src" "$cand" 2>/dev/null || true
+                fi
+            elif [ -f "$cand" ]; then
+                if grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then
+                    ln -sf "$src" "$cand" 2>/dev/null || true
+                fi
+            fi
+        done
+    done
 }
 
 # Acquire kernel-level flock on LOCK_FILE WITHOUT truncating an active lock holder's PID.

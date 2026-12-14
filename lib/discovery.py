@@ -179,6 +179,24 @@ class RcloneRemoteInfo:
 
 
 @dataclass
+class GitRepoStatus:
+    is_git_repo: bool
+    branch: str = ""
+    head_short: str = ""
+    modified_scripts: List[str] = field(default_factory=list)
+
+
+@dataclass
+class CleanupResult:
+    replaced: List[Tuple[str, str]] = field(default_factory=list)
+    backed_up: List[str] = field(default_factory=list)
+    unwritable: List[Tuple[str, str]] = field(default_factory=list)
+    linked_system: List[str] = field(default_factory=list)
+    active_delete_path: str = ""
+    delete_points_to_repo: bool = False
+
+
+@dataclass
 class PreflightReport:
     target_user: str
     target_home: str
@@ -202,6 +220,7 @@ class PreflightReport:
     python_ok: bool
     same_fs_ok: bool
     same_fs_msg: str
+    git_status: Optional[GitRepoStatus] = None
 
 
 def _is_nas_volume_path(mount_point: str) -> bool:
@@ -387,35 +406,282 @@ def _count_videos_shallow(path: str, max_depth: int = 2, max_count: int = 250) -
     return count
 
 
+_FIND_SYS_PRUNES = (
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/usr",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/var",
+    "/boot",
+    "/snap",
+)
+
+_FIND_DIR_PRUNES = (
+    ".*",
+    "node_modules",
+    "@eaDir",
+    "#recycle",
+    "lost+found",
+    "__pycache__",
+    "venv",
+    "overlay2",
+)
+
+_FIND_TARGET_NAMES = (
+    "movies",
+    "films",
+    "shows",
+    "tv shows",
+    "tv",
+    "series",
+    "downloads",
+    "download",
+    "upload",
+    "uploads",
+    "ingest",
+    "incoming",
+    "putio",
+    "put.io",
+    "torrents",
+    "complete",
+    "completed",
+    "jellyfin",
+    "media",
+    "data",
+    "config",
+)
+
+
+def _find_directories_with_find(
+    roots: Sequence[str],
+    max_depth: int,
+    time_budget: float,
+) -> Optional[List[str]]:
+    """Use the system `find` binary to locate candidate media/download/config dirs rapidly."""
+    find_bin = shutil.which("find")
+    if not find_bin:
+        return None
+
+    existing_roots = [os.path.abspath(r) for r in roots if r and os.path.isdir(r)]
+    if not existing_roots:
+        return []
+
+    active_sys_prunes = [
+        p for p in _FIND_SYS_PRUNES
+        if not any(r == p or r.startswith(p + "/") for r in existing_roots)
+    ]
+
+    prune_terms: List[str] = []
+    for p in active_sys_prunes:
+        prune_terms.extend(["-path", p, "-o"])
+    for name in _FIND_DIR_PRUNES:
+        if name == ".*" and any(os.path.basename(os.path.normpath(r)).startswith(".") for r in existing_roots):
+            continue
+        prune_terms.extend(["-name", name, "-o"])
+    if prune_terms:
+        prune_terms.pop()
+
+    match_terms: List[str] = []
+    for name in _FIND_TARGET_NAMES:
+        match_terms.extend(["-iname", name, "-o"])
+    match_terms.pop()
+
+    cmd: List[str] = [find_bin, *existing_roots, "-maxdepth", str(max(1, int(max_depth)))]
+    if prune_terms:
+        cmd.extend(["(", *prune_terms, ")", "-prune", "-o"])
+    cmd.extend(["-type", "d", "(", *match_terms, ")", "-print"])
+
+    timeout = max(2.0, min(float(time_budget), 8.0))
+    stdout = ""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        stdout = proc.stdout or ""
+        if proc.returncode != 0 and not stdout.strip():
+            err_l = (proc.stderr or "").lower()
+            if any(tok in err_l for tok in ("unknown predicate", "invalid", "unrecognized", "illegal option")):
+                return None
+    except subprocess.TimeoutExpired as exc:
+        if isinstance(exc.stdout, bytes):
+            stdout = exc.stdout.decode("utf-8", errors="replace")
+        else:
+            stdout = exc.stdout or ""
+        if not stdout.strip():
+            return None
+    except OSError:
+        return None
+
+    seen: Set[str] = set()
+    out: List[str] = []
+    for line in stdout.splitlines():
+        p = line.strip()
+        if p and p not in seen and os.path.isdir(p):
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _classify_candidate_dir(
+    cur: str,
+    real_cur: str,
+    media_dirs: List[DiscoveredDir],
+    dl_dirs: List[DiscoveredDir],
+    jf_dirs: List[DiscoveredDir],
+) -> None:
+    """Evaluate a single directory against Jellyfin config, Media root, and Downloads signatures."""
+    try:
+        entries = list(os.scandir(cur))
+    except OSError:
+        return
+
+    child_dir_names: Dict[str, str] = {}
+    direct_videos = 0
+    for e in entries:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                lname = e.name.lower()
+                if lname not in _SKIP_SCAN_DIRS and not lname.startswith("."):
+                    child_dir_names[lname] = e.path
+            elif e.is_file(follow_symlinks=False) and is_video_file(e.name):
+                direct_videos += 1
+        except OSError:
+            continue
+
+    try:
+        st_dev = os.stat(cur).st_dev
+    except OSError:
+        return
+
+    base_lower = os.path.basename(cur).lower()
+
+    if (
+        os.path.isfile(os.path.join(cur, "data", "jellyfin.db"))
+        or os.path.isfile(os.path.join(cur, "config", "system.xml"))
+    ):
+        jf_dirs.append(
+            DiscoveredDir(
+                path=cur,
+                realpath=real_cur,
+                st_dev=st_dev,
+                video_count=0,
+                role="jellyfin_config",
+                reason="contains jellyfin.db / system.xml",
+            )
+        )
+
+    has_movies = any(k in child_dir_names for k in ("movies", "films"))
+    has_shows = any(k in child_dir_names for k in ("shows", "tv shows", "tv", "series"))
+    if has_movies or has_shows:
+        vcount = _count_videos_shallow(cur, max_depth=3, max_count=200)
+        parts = []
+        if has_movies:
+            parts.append("Movies")
+        if has_shows:
+            parts.append("Shows")
+        media_dirs.append(
+            DiscoveredDir(
+                path=cur,
+                realpath=real_cur,
+                st_dev=st_dev,
+                video_count=vcount,
+                role="media",
+                reason=f"contains {' & '.join(parts)} ({vcount} video(s))",
+            )
+        )
+
+    if base_lower in _DOWNLOAD_DIR_NAMES or (
+        base_lower in ("jellyfin", "putio", "media") and direct_videos > 0
+    ):
+        vcount = direct_videos or _count_videos_shallow(cur, max_depth=2, max_count=200)
+        reason = f"name '{os.path.basename(cur)}' ({vcount} video(s))"
+        if base_lower not in _MEDIA_SUBFOLDER_NAMES:
+            dl_dirs.append(
+                DiscoveredDir(
+                    path=cur,
+                    realpath=real_cur,
+                    st_dev=st_dev,
+                    video_count=vcount,
+                    role="downloads",
+                    reason=reason,
+                )
+            )
+
+
 def scan_for_media_directories(
     search_roots: Optional[Sequence[str]] = None,
     max_depth: int = 4,
     time_budget: float = 10.0,
+    target_home: str = "",
 ) -> Tuple[List[DiscoveredDir], List[DiscoveredDir], List[DiscoveredDir]]:
     """
-    Search mounted volumes and NAS paths for Media, Downloads/Upload, and Jellyfin config dirs.
+    Search mounted volumes, NAS paths, and user homes (via `find` with pure-Python fallback)
+    for Media, Downloads/Upload, and Jellyfin config dirs.
     Returns (media_candidates, downloads_candidates, jellyfin_config_candidates).
     """
     if search_roots is None:
         roots: List[str] = []
         for vol in discover_mounted_volumes():
-            if vol.is_nas_volume:
+            if vol.mount_point != "/":
                 roots.append(vol.mount_point)
-        for pat in ("/volume*", "/mnt/*", "/media/*", "/data*", "/srv/*"):
-            for m in sorted(glob.glob(pat)):
-                if os.path.isdir(m):
-                    roots.append(m)
+        if target_home and os.path.isdir(target_home):
+            roots.append(target_home)
+            roots.append(os.path.realpath(target_home))
         home_real = os.path.realpath(os.path.expanduser("~"))
         if os.path.isdir(home_real):
             roots.append(home_real)
-        search_roots = list(dict.fromkeys(roots))
+        for pat in ("/volume*", "/mnt/*", "/media/*", "/data*", "/srv/*", "/pool*", "/tank*", "/storage*"):
+            for m in sorted(glob.glob(pat)):
+                if os.path.isdir(m):
+                    roots.append(m)
+        dedup_roots: List[str] = []
+        seen_root_real: Set[str] = set()
+        for r in roots:
+            if not r or not os.path.isdir(r):
+                continue
+            rr = os.path.realpath(r)
+            if rr not in seen_root_real:
+                seen_root_real.add(rr)
+                dedup_roots.append(r)
+        search_roots = dedup_roots
 
-    deadline = time.monotonic() + max(1.0, time_budget)
     seen_real: Set[str] = set()
     media_dirs: List[DiscoveredDir] = []
     dl_dirs: List[DiscoveredDir] = []
     jf_dirs: List[DiscoveredDir] = []
 
+    found_by_find = _find_directories_with_find(search_roots, max_depth=max_depth, time_budget=time_budget)
+    if found_by_find is not None:
+        cand_dirs: List[str] = []
+        for r in search_roots:
+            if r and os.path.isdir(r):
+                cand_dirs.append(os.path.abspath(r))
+        for p in found_by_find:
+            cand_dirs.append(p)
+            base_l = os.path.basename(p).lower()
+            if base_l in _MEDIA_SUBFOLDER_NAMES or base_l in ("data", "config"):
+                parent = os.path.dirname(p)
+                if parent and os.path.isdir(parent) and parent != "/":
+                    cand_dirs.append(parent)
+
+        deadline = time.monotonic() + max(1.0, time_budget)
+        for cur in cand_dirs:
+            if time.monotonic() >= deadline:
+                break
+            real_cur = os.path.realpath(cur)
+            if real_cur in seen_real:
+                continue
+            seen_real.add(real_cur)
+            _classify_candidate_dir(cur, real_cur, media_dirs, dl_dirs, jf_dirs)
+
+        media_dirs.sort(key=lambda d: (-d.video_count, d.path.lower()))
+        dl_dirs.sort(key=lambda d: (-d.video_count, d.path.lower()))
+        jf_dirs.sort(key=lambda d: d.path.lower())
+        return media_dirs, dl_dirs, jf_dirs
+
+    deadline = time.monotonic() + max(1.0, time_budget)
     stack: List[Tuple[str, int]] = []
     for r in search_roots:
         if r and os.path.isdir(r):
@@ -428,87 +694,20 @@ def scan_for_media_directories(
             continue
         seen_real.add(real_cur)
 
-        try:
-            entries = list(os.scandir(cur))
-        except OSError:
-            continue
+        _classify_candidate_dir(cur, real_cur, media_dirs, dl_dirs, jf_dirs)
 
-        child_dir_names: Dict[str, str] = {}
-        direct_videos = 0
-        for e in entries:
+        if depth + 1 <= max_depth:
             try:
-                if e.is_dir(follow_symlinks=False):
-                    lname = e.name.lower()
-                    if lname not in _SKIP_SCAN_DIRS and not lname.startswith("."):
-                        child_dir_names[lname] = e.path
-                        if depth + 1 <= max_depth:
-                            stack.append((e.path, depth + 1))
-                elif e.is_file(follow_symlinks=False) and is_video_file(e.name):
-                    direct_videos += 1
+                for e in os.scandir(cur):
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            lname = e.name.lower()
+                            if lname not in _SKIP_SCAN_DIRS and not lname.startswith("."):
+                                stack.append((e.path, depth + 1))
+                    except OSError:
+                        continue
             except OSError:
                 continue
-
-        try:
-            st_dev = os.stat(cur).st_dev
-        except OSError:
-            continue
-
-        base_lower = os.path.basename(cur).lower()
-
-        # Check Jellyfin config directory signature
-        if (
-            os.path.isfile(os.path.join(cur, "data", "jellyfin.db"))
-            or os.path.isfile(os.path.join(cur, "config", "system.xml"))
-        ):
-            jf_dirs.append(
-                DiscoveredDir(
-                    path=cur,
-                    realpath=real_cur,
-                    st_dev=st_dev,
-                    video_count=0,
-                    role="jellyfin_config",
-                    reason="contains jellyfin.db / system.xml",
-                )
-            )
-
-        # Check Media root signature (contains Movies/ and/or Shows/)
-        has_movies = any(k in child_dir_names for k in ("movies", "films"))
-        has_shows = any(k in child_dir_names for k in ("shows", "tv shows", "tv", "series"))
-        if has_movies or has_shows:
-            vcount = _count_videos_shallow(cur, max_depth=3, max_count=200)
-            parts = []
-            if has_movies:
-                parts.append("Movies")
-            if has_shows:
-                parts.append("Shows")
-            media_dirs.append(
-                DiscoveredDir(
-                    path=cur,
-                    realpath=real_cur,
-                    st_dev=st_dev,
-                    video_count=vcount,
-                    role="media",
-                    reason=f"contains {' & '.join(parts)} ({vcount} video(s))",
-                )
-            )
-
-        # Check Downloads / Upload / Ingest directory signature
-        if base_lower in _DOWNLOAD_DIR_NAMES or (
-            base_lower in ("jellyfin", "putio", "media") and direct_videos > 0
-        ):
-            vcount = direct_videos or _count_videos_shallow(cur, max_depth=2, max_count=200)
-            reason = f"name '{os.path.basename(cur)}' ({vcount} video(s))"
-            if base_lower not in _MEDIA_SUBFOLDER_NAMES:
-                dl_dirs.append(
-                    DiscoveredDir(
-                        path=cur,
-                        realpath=real_cur,
-                        st_dev=st_dev,
-                        video_count=vcount,
-                        role="downloads",
-                        reason=reason,
-                    )
-                )
 
     media_dirs.sort(key=lambda d: (-d.video_count, d.path.lower()))
     dl_dirs.sort(key=lambda d: (-d.video_count, d.path.lower()))
@@ -607,31 +806,71 @@ def is_reel_sort_script(path: str) -> bool:
     return any(marker in low for marker in _REEL_SORT_SCRIPT_MARKERS)
 
 
+_SCRIPT_NAMES_TO_SCAN = (
+    "putsync.sh",
+    "get_movie.sh",
+    "get_media.sh",
+    "initial-import.sh",
+    "import_media.sh",
+    "delete.sh",
+    "jellyfin-docker-setup.sh",
+    "docker-reinstall.sh",
+    "sorter.py",
+    "reel-sort.sh",
+    "install.sh",
+    "setup.sh",
+)
+
+
+def _canonical_script_map(script_dir: str) -> Dict[str, str]:
+    """Return mapping of all script + alias filenames to canonical files in script_dir."""
+    canonical = (
+        "putsync.sh",
+        "get_movie.sh",
+        "sorter.py",
+        "delete.sh",
+        "initial-import.sh",
+        "jellyfin-docker-setup.sh",
+        "reel-sort.sh",
+        "install.sh",
+    )
+    aliases = (
+        ("get_media.sh", "get_movie.sh"),
+        ("import_media.sh", "initial-import.sh"),
+        ("docker-reinstall.sh", "jellyfin-docker-setup.sh"),
+        ("setup.sh", "install.sh"),
+    )
+    mapping = {s: os.path.join(script_dir, s) for s in canonical}
+    for alias_s, target_s in aliases:
+        mapping[alias_s] = os.path.join(script_dir, target_s)
+    return mapping
+
+
 def detect_existing_symlinks(
     target_home: str,
     script_dir: str,
     extra_bin_dirs: Optional[Sequence[str]] = None,
 ) -> List[SymlinkInfo]:
-    """Inspect ~/.local/bin, /root/.local/bin, and /usr/local/bin for Reel Sort links or stale copies."""
-    names = (
-        "putsync.sh",
-        "get_movie.sh",
-        "get_media.sh",
-        "initial-import.sh",
-        "import_media.sh",
-        "delete.sh",
-        "jellyfin-docker-setup.sh",
-        "docker-reinstall.sh",
-        "sorter.py",
-        "reel-sort.sh",
-        "install.sh",
-        "setup.sh",
-    )
+    """Inspect ~/.local/bin, all $PATH directories, and NAS bin dirs for Reel Sort links or stale copies."""
     real_repo = os.path.realpath(script_dir)
-    raw_bin_dirs: List[str] = [os.path.join(target_home, ".local", "bin")]
+    primary_bin = os.path.realpath(os.path.join(target_home, ".local", "bin"))
+
+    raw_bin_dirs: List[str] = [
+        os.path.join(target_home, ".local", "bin"),
+        os.path.join(target_home, "bin"),
+    ]
     if os.path.exists(target_home):
-        raw_bin_dirs.append(os.path.join(os.path.realpath(target_home), ".local", "bin"))
-    raw_bin_dirs.extend(["/root/.local/bin", "/usr/local/bin"])
+        real_home = os.path.realpath(target_home)
+        raw_bin_dirs.append(os.path.join(real_home, ".local", "bin"))
+        raw_bin_dirs.append(os.path.join(real_home, "bin"))
+
+    for pdir in os.environ.get("PATH", "").split(os.pathsep):
+        if pdir:
+            raw_bin_dirs.append(pdir)
+
+    raw_bin_dirs.extend(["/root/.local/bin", "/root/bin", "/usr/local/bin", "/usr/local/sbin"])
+    raw_bin_dirs.extend(sorted(glob.glob("/home/*/.local/bin")))
+    raw_bin_dirs.extend(sorted(glob.glob("/volume*/home/*/.local/bin")))
     if extra_bin_dirs:
         raw_bin_dirs.extend(extra_bin_dirs)
 
@@ -650,13 +889,20 @@ def detect_existing_symlinks(
     seen_paths: Set[str] = set()
 
     for bdir in bin_dirs:
-        for name in names:
+        real_bdir = os.path.realpath(bdir)
+        for name in _SCRIPT_NAMES_TO_SCAN:
             lp = os.path.join(bdir, name)
             if lp in seen_paths:
                 continue
             if os.path.islink(lp):
+                try:
+                    raw_tgt = os.readlink(lp)
+                except OSError:
+                    raw_tgt = ""
+                if name in ("install.sh", "setup.sh") and real_bdir != primary_bin:
+                    if "jellyfin-reel-sort" not in raw_tgt.lower() and not (os.path.isfile(lp) and is_reel_sort_script(lp)):
+                        continue
                 seen_paths.add(lp)
-                raw_tgt = os.readlink(lp)
                 real_tgt = os.path.realpath(lp)
                 exists = os.path.exists(lp)
                 in_repo = real_tgt.startswith(real_repo + os.sep) or real_tgt == real_repo
@@ -680,7 +926,264 @@ def detect_existing_symlinks(
                         is_symlink=False,
                     )
                 )
+
+    # Also check top-level target_home for stray regular-file copies (e.g., ~/delete.sh)
+    for home_cand in {target_home, os.path.realpath(target_home) if os.path.exists(target_home) else target_home}:
+        if not home_cand or not os.path.isdir(home_cand) or os.path.realpath(home_cand) == real_repo:
+            continue
+        for name in _SCRIPT_NAMES_TO_SCAN:
+            lp = os.path.join(home_cand, name)
+            if lp in seen_paths or os.path.islink(lp):
+                continue
+            if os.path.isfile(lp) and is_reel_sort_script(lp):
+                seen_paths.add(lp)
+                found.append(
+                    SymlinkInfo(
+                        link_path=lp,
+                        target="(regular file — stray copy in home)",
+                        exists=True,
+                        points_to_repo=False,
+                        is_symlink=False,
+                    )
+                )
+
     return found
+
+
+def inspect_git_repo(script_dir: str) -> GitRepoStatus:
+    """Inspect git branch, HEAD commit, and locally modified tracked scripts."""
+    git_bin = shutil.which("git")
+    if not git_bin or not os.path.exists(os.path.join(script_dir, ".git")):
+        return GitRepoStatus(is_git_repo=False)
+
+    branch = ""
+    head_short = ""
+    modified: List[str] = []
+    try:
+        br = subprocess.run(
+            [git_bin, "-c", f"safe.directory={script_dir}", "-C", script_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if br.returncode == 0:
+            branch = br.stdout.strip()
+        hd = subprocess.run(
+            [git_bin, "-c", f"safe.directory={script_dir}", "-C", script_dir, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if hd.returncode == 0:
+            head_short = hd.stdout.strip()
+        st = subprocess.run(
+            [git_bin, "-c", f"safe.directory={script_dir}", "-C", script_dir, "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if st.returncode == 0:
+            for line in st.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel = line[3:].strip()
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                rel = rel.strip('"')
+                if rel.endswith((".sh", ".py")):
+                    modified.append(rel)
+    except Exception:
+        pass
+
+    return GitRepoStatus(
+        is_git_repo=True,
+        branch=branch,
+        head_short=head_short,
+        modified_scripts=modified,
+    )
+
+
+def backup_and_update_git_repo(script_dir: str, backup_dir: str) -> Tuple[bool, List[str], str]:
+    """Back up locally modified tracked scripts into backup_dir, restore them, and fast-forward git."""
+    git_bin = shutil.which("git")
+    status = inspect_git_repo(script_dir)
+    if not git_bin or not status.is_git_repo:
+        return False, [], "Not a git repository (no .git metadata)."
+
+    backed_up: List[str] = []
+    if status.modified_scripts:
+        os.makedirs(backup_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        for rel in status.modified_scripts:
+            src = os.path.join(script_dir, rel)
+            if os.path.isfile(src):
+                safe_name = rel.replace(os.sep, "_")
+                dst = os.path.join(backup_dir, f"{safe_name}.bak.{ts}")
+                cnt = 1
+                while os.path.exists(dst):
+                    dst = os.path.join(backup_dir, f"{safe_name}.bak.{ts}_{cnt}")
+                    cnt += 1
+                shutil.copy2(src, dst)
+                backed_up.append(dst)
+
+        chk = subprocess.run(
+            [git_bin, "-c", f"safe.directory={script_dir}", "-C", script_dir, "checkout", "--", *status.modified_scripts],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if chk.returncode != 0:
+            msg = chk.stderr.strip() or chk.stdout.strip() or "Failed to restore modified scripts"
+            return False, backed_up, msg
+
+    try:
+        pull = subprocess.run(
+            [git_bin, "-c", f"safe.directory={script_dir}", "-C", script_dir, "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+    except subprocess.TimeoutExpired:
+        return False, backed_up, "Timed out running git pull --ff-only"
+
+    out = (pull.stdout or "").strip() or (pull.stderr or "").strip()
+    if pull.returncode != 0:
+        return False, backed_up, out or f"git pull --ff-only exited with {pull.returncode}"
+    return True, backed_up, out or "Already up to date."
+
+
+def cleanup_stale_installations(
+    target_home: str,
+    script_dir: str,
+    install_dir: str,
+    backup_dir: str,
+    shadow_dirs: Optional[Sequence[str]] = None,
+    system_bin_dir: str = "",
+    include_env_path: bool = True,
+) -> CleanupResult:
+    """
+    Scan bin directories across $PATH and standard locations for stale Reel Sort copies
+    or broken symlinks, back up regular files into backup_dir, replace with clean symlinks
+    into script_dir, and optionally link core CLI tools into system_bin_dir (e.g. /usr/local/bin).
+    """
+    res = CleanupResult()
+    all_targets = _canonical_script_map(script_dir)
+    real_repo = os.path.realpath(script_dir)
+    real_install = os.path.realpath(install_dir) if install_dir else ""
+
+    raw_dirs: List[str] = []
+    if shadow_dirs is not None:
+        raw_dirs.extend(shadow_dirs)
+    else:
+        if include_env_path:
+            raw_dirs.extend(p for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+        raw_dirs.extend(
+            [
+                os.path.join(target_home, "bin"),
+                "/usr/local/bin",
+                "/usr/local/sbin",
+                "/root/.local/bin",
+                "/root/bin",
+                target_home,
+            ]
+        )
+        if target_home and os.path.exists(target_home):
+            raw_dirs.append(os.path.realpath(target_home))
+        raw_dirs.extend(sorted(glob.glob("/home/*/.local/bin")))
+        raw_dirs.extend(sorted(glob.glob("/volume*/home/*/.local/bin")))
+
+    seen_dirs: Set[str] = set()
+    scan_dirs: List[str] = []
+    for d in raw_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        real_d = os.path.realpath(d)
+        if real_d in (real_repo, real_install) or real_d in seen_dirs:
+            continue
+        seen_dirs.add(real_d)
+        scan_dirs.append(d)
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    for sdir in scan_dirs:
+        writable = os.access(sdir, os.W_OK)
+        for name, repo_src in all_targets.items():
+            if not os.path.isfile(repo_src):
+                continue
+            cand = os.path.join(sdir, name)
+            if not os.path.lexists(cand):
+                continue
+
+            is_link = os.path.islink(cand)
+            if is_link:
+                if os.path.realpath(cand) == os.path.realpath(repo_src):
+                    continue
+                if name in ("install.sh", "setup.sh"):
+                    try:
+                        raw_link = os.readlink(cand).lower()
+                    except OSError:
+                        raw_link = ""
+                    if "jellyfin-reel-sort" not in raw_link and not (os.path.isfile(cand) and is_reel_sort_script(cand)):
+                        continue
+                if not writable:
+                    res.unwritable.append((cand, repo_src))
+                    continue
+                try:
+                    os.unlink(cand)
+                    os.symlink(repo_src, cand)
+                    res.replaced.append((cand, repo_src))
+                except OSError:
+                    res.unwritable.append((cand, repo_src))
+            elif os.path.isfile(cand) and is_reel_sort_script(cand):
+                if not writable:
+                    res.unwritable.append((cand, repo_src))
+                    continue
+                try:
+                    os.makedirs(backup_dir, exist_ok=True)
+                    dst_bak = os.path.join(backup_dir, f"{name}.bak.{ts}")
+                    cnt = 1
+                    while os.path.exists(dst_bak):
+                        dst_bak = os.path.join(backup_dir, f"{name}.bak.{ts}_{cnt}")
+                        cnt += 1
+                    shutil.copy2(cand, dst_bak)
+                    res.backed_up.append(dst_bak)
+                    os.unlink(cand)
+                    os.symlink(repo_src, cand)
+                    res.replaced.append((cand, repo_src))
+                except OSError:
+                    res.unwritable.append((cand, repo_src))
+
+    if system_bin_dir and os.path.isdir(system_bin_dir) and os.access(system_bin_dir, os.W_OK):
+        real_sys = os.path.realpath(system_bin_dir)
+        if real_sys not in (real_repo, real_install):
+            cli_core = (
+                "putsync.sh",
+                "get_movie.sh",
+                "get_media.sh",
+                "sorter.py",
+                "delete.sh",
+                "initial-import.sh",
+                "import_media.sh",
+                "jellyfin-docker-setup.sh",
+                "docker-reinstall.sh",
+                "reel-sort.sh",
+            )
+            for name in cli_core:
+                repo_src = all_targets.get(name, "")
+                if not repo_src or not os.path.isfile(repo_src):
+                    continue
+                dst = os.path.join(system_bin_dir, name)
+                if not os.path.lexists(dst):
+                    try:
+                        os.symlink(repo_src, dst)
+                        res.linked_system.append(dst)
+                    except OSError:
+                        pass
+
+    active_del = shutil.which("delete.sh") or ""
+    res.active_delete_path = active_del
+    repo_del = os.path.realpath(os.path.join(script_dir, "delete.sh"))
+    res.delete_points_to_repo = bool(active_del and os.path.realpath(active_del) == repo_del)
+    return res
 
 
 def detect_existing_cron(target_user: str = "") -> List[str]:
@@ -939,7 +1442,7 @@ def run_preflight_audit(
     volumes = discover_mounted_volumes()
 
     if scan_volumes:
-        media_cands, dl_cands, jf_cands = scan_for_media_directories()
+        media_cands, dl_cands, jf_cands = scan_for_media_directories(target_home=target_home)
     else:
         media_cands, dl_cands, jf_cands = [], [], []
 
@@ -957,6 +1460,7 @@ def run_preflight_audit(
     cron_entries = detect_existing_cron(target_user)
     rclone_remotes = discover_rclone_configs(target_home=target_home, real_home=real_home)
     active_lock_pid = _read_active_lock(cfg.lock_file)
+    git_status = inspect_git_repo(script_dir)
 
     py_ok = True
     try:
@@ -990,11 +1494,19 @@ def run_preflight_audit(
         python_ok=py_ok,
         same_fs_ok=same_fs_ok,
         same_fs_msg=same_fs_msg or "Same partition (hardlinks supported)",
+        git_status=git_status,
     )
 
 
 def format_preflight_report(report: PreflightReport) -> str:
     """Format a PreflightReport cleanly for terminal output."""
+    git_line = "Not a git checkout"
+    if report.git_status and report.git_status.is_git_repo:
+        gs = report.git_status
+        git_line = f"{gs.branch or 'unknown'} @ {gs.head_short or '?'}"
+        if gs.modified_scripts:
+            git_line += f"  (! modified: {', '.join(gs.modified_scripts)} — run ./install.sh --update)"
+
     lines: List[str] = [
         "======================================================================",
         "  Jellyfin Reel Sort — Read-Only Preflight Audit",
@@ -1003,6 +1515,7 @@ def format_preflight_report(report: PreflightReport) -> str:
         f"  Home Path:         {report.target_home}"
         + (f" -> {report.real_home} (symlink)" if report.home_is_symlink else ""),
         f"  Repo Directory:    {report.script_dir}",
+        f"  Git Checkout:      {git_line}",
         f"  Existing Config:   {report.config_file or 'None (will create on setup)'}",
         f"  Existing .env:     {report.dotenv_file or 'None'}",
         f"  Python Deps:       {'OK (guessit + subliminal)' if report.python_ok else 'Missing'}",
