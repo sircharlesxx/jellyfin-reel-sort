@@ -834,11 +834,15 @@ def pre_sync_check(
     print(f"[*] Running smart pre-sync check on remote '{remote}:/'...")
     try:
         rclone_bin = shutil.which("rclone") or "rclone"
+        rc_env = dict(os.environ)
+        if c.rclone_config:
+            rc_env["RCLONE_CONFIG"] = c.rclone_config
         res = subprocess.run(
             [rclone_bin, "lsf", f"{remote}:/", "--recursive", "--files-only"],
             capture_output=True,
             text=True,
             timeout=45,
+            env=rc_env,
         )
         if res.returncode != 0:
             print(f"  [!] Notice: rclone lsf returned code {res.returncode}. Skipping pre-sync filter.")

@@ -33,7 +33,8 @@ Usage: $(basename "$0") [OPTIONS]
 Interactive setup wizard & dependency installer for Jellyfin Reel Sort.
 
 Options:
-  -y, --yes, --non-interactive   Accept auto-detected defaults without TUI prompts
+  --check, --audit               Run read-only preflight audit (zero changes, zero downtime)
+  -y, --yes, --non-interactive   Accept auto-detected/existing values without TUI prompts
   --no-color                     Disable ANSI color output
   -h, --help                     Show this help message
 EOF
@@ -53,6 +54,7 @@ for arg in "${ORIG_ARGS[@]}"; do
 done
 
 detect_target_user "$SCRIPT_DIR"
-export TARGET_USER TARGET_HOME TARGET_REAL_HOME TARGET_UID TARGET_GID TARGET_GROUP
+detect_rclone_config
+export TARGET_USER TARGET_HOME TARGET_REAL_HOME TARGET_UID TARGET_GID TARGET_GROUP RCLONE_CONFIG
 
 exec python3 "$SCRIPT_DIR/tui/install_tui.py" "${TUI_ARGS[@]}"

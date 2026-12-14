@@ -142,6 +142,7 @@ class ReelConfig:
     jellyfin_url: str = ""
     jellyfin_api_key: str = ""
     remote_name: str = "put.io"
+    rclone_config: str = ""
     log_file: str = ""
     lock_file: str = "/tmp/jellyfin_reel_sort.lock"
     sync_transfers: int = 1
@@ -214,6 +215,20 @@ def parse_shell_kv_file(path: str) -> Dict[str, str]:
     return result
 
 
+def backup_file(path: str) -> Optional[str]:
+    """Create a timestamped backup copy of path before modifying it; returns backup path or None."""
+    if not path or not os.path.isfile(path):
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bak_path = f"{path}.bak.{stamp}"
+    counter = 1
+    while os.path.exists(bak_path):
+        bak_path = f"{path}.bak.{stamp}.{counter}"
+        counter += 1
+    shutil.copy2(path, bak_path)
+    return bak_path
+
+
 def save_config(path: str, updates: Dict[str, Any]) -> None:
     """Safely update or append key=value entries in a config/.env file."""
     parent = os.path.dirname(os.path.abspath(path))
@@ -272,14 +287,17 @@ def save_config(path: str, updates: Dict[str, Any]) -> None:
 
 
 def find_config_file(explicit_path: Optional[str] = None) -> Optional[str]:
-    """Locate jellyfin-reel-sort.conf across explicit path, env, user home, and /etc."""
+    """Locate jellyfin-reel-sort.conf across explicit path, env, user homes, NAS volumes, and /etc."""
     candidates: List[Optional[str]] = [
         explicit_path,
         os.environ.get("JELLYFIN_SORT_CONFIG"),
         os.path.expanduser("~/.config/jellyfin-reel-sort.conf"),
         "/etc/jellyfin-reel-sort.conf",
+        "/root/.config/jellyfin-reel-sort.conf",
     ]
     for h in sorted(glob.glob("/home/*/.config/jellyfin-reel-sort.conf")):
+        candidates.append(h)
+    for h in sorted(glob.glob("/volume*/home/*/.config/jellyfin-reel-sort.conf")):
         candidates.append(h)
 
     for c in candidates:
@@ -375,10 +393,17 @@ def load_config(
                 os.path.expanduser("~/downloads"),
                 os.path.expanduser("~/Downloads"),
                 "/volume*/home/*/Jellyfin/downloads",
+                "/volume*/jellyfin/upload",
+                "/volume*/Jellyfin/upload",
+                "/volume*/upload",
+                "/volume*/jellyfin/downloads",
                 "/volume*/Jellyfin/downloads",
+                "/volume*/*/downloads",
                 "/volume*/downloads",
                 "/volume*/Downloads",
+                "/mnt/*/jellyfin/*",
                 "/mnt/*/downloads",
+                "/srv/*/jellyfin/*",
                 "/media/downloads",
                 "/data/downloads",
                 "/downloads",
@@ -396,11 +421,14 @@ def load_config(
                 os.path.expanduser("~/Media"),
                 "/volume*/home/*/Jellyfin/media",
                 "/volume*/Jellyfin/media",
+                "/volume*/jellyfin/media",
+                "/volume*/*/media",
                 "/volume*/media",
                 "/volume*/Media",
                 "/volume*/video",
                 "/mnt/*/media",
                 "/mnt/*/Media",
+                "/srv/*/media",
                 "/media",
                 "/data/media",
             ])
@@ -452,6 +480,7 @@ def load_config(
     jellyfin_url = get_val("JELLYFIN_URL", "").rstrip("/")
     jellyfin_api_key = get_val("JELLYFIN_API_KEY", "")
     remote_name = get_val("REMOTE_NAME", "put.io")
+    rclone_config = get_val("RCLONE_CONFIG", "")
     log_file = get_val("LOG_FILE", "")
     lock_file = get_val("LOCK_FILE", "/tmp/jellyfin_reel_sort.lock")
     modem_warmup = get_val("MODEM_WARMUP", "true")
@@ -480,6 +509,7 @@ def load_config(
         jellyfin_url=jellyfin_url,
         jellyfin_api_key=jellyfin_api_key,
         remote_name=remote_name,
+        rclone_config=rclone_config,
         log_file=log_file,
         lock_file=lock_file,
         sync_transfers=sync_transfers,

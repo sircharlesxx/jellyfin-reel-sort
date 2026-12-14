@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jellyfin Reel Sort — Modern Interactive Installer & Configuration Wizard."""
+"""Jellyfin Reel Sort — Dynamic Multi-Volume & Zero-Downtime Setup Wizard."""
 
 from __future__ import annotations
 
@@ -16,10 +16,25 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from lib.config import (
+    backup_file,
     check_jellyfin_status,
-    discover_directory,
+    format_bytes,
+    load_config,
+    parse_shell_kv_file,
     same_filesystem,
     save_config,
+)
+from lib.discovery import (
+    PreflightReport,
+    RcloneRemoteInfo,
+    detect_existing_hardlinks,
+    discover_rclone_configs,
+    extract_putio_access_token,
+    format_preflight_report,
+    run_preflight_audit,
+    scan_for_media_directories,
+    verify_putio_token,
+    write_rclone_putio_remote,
 )
 from lib.tui import (
     TerminalScreen,
@@ -27,7 +42,9 @@ from lib.tui import (
     modal_confirm,
     modal_input,
     modal_message,
+    run_with_spinner,
     select_menu,
+    truncate_ansi,
 )
 
 
@@ -101,16 +118,6 @@ def install_python_dependencies(target_user: str, target_home: str, target_uid: 
     return venv_py
 
 
-def detect_rclone_remotes() -> List[str]:
-    if not shutil.which("rclone"):
-        return []
-    try:
-        out = subprocess.check_output(["rclone", "listremotes"], stderr=subprocess.DEVNULL, text=True, timeout=5)
-        return [line.strip().rstrip(":") for line in out.splitlines() if line.strip()]
-    except Exception:
-        return []
-
-
 def detect_render_gid() -> str:
     render_dev = "/dev/dri/renderD128"
     if os.path.exists(render_dev):
@@ -140,18 +147,40 @@ def detect_timezone() -> str:
     return "America/Chicago"
 
 
-def _apply_installation(settings: Dict[str, Any]) -> None:
+def _mask_secret(val: str) -> str:
+    if not val:
+        return "(none)"
+    if len(val) <= 6:
+        return "****"
+    return f"****{val[-4:]}"
+
+
+def _resolve_default_log_file(existing_conf: Dict[str, str], state_dir: str) -> str:
+    if existing_conf.get("LOG_FILE"):
+        return existing_conf["LOG_FILE"]
+    if os.path.isfile("/var/log/jellyfin-reel-sort.log") or (os.geteuid() == 0 and os.access("/var/log", os.W_OK)):
+        return "/var/log/jellyfin-reel-sort.log"
+    return os.path.join(state_dir, "sync.log")
+
+
+def _apply_installation(settings: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Apply config, directory preparation, and symlinks without touching running services.
+    Creates timestamped .bak.* backups before modifying existing config or .env files.
+    """
     target_uid = settings["target_uid"]
     target_gid = settings["target_gid"]
-    downloads_dir = settings["downloads_dir"].rstrip("/")
-    media_dir = settings["media_dir"].rstrip("/")
-    shows_dir = f"{media_dir}/Shows"
-    movies_dir = f"{media_dir}/Movies"
-    archive_dir = settings["archive_dir"].rstrip("/") if settings["archive_dir"] else ""
+    downloads_dir = settings["downloads_dir"].rstrip("/") or "/"
+    media_dir = settings["media_dir"].rstrip("/") or "/"
+    shows_dir = settings.get("shows_dir", "").rstrip("/") or f"{media_dir.rstrip('/')}/Shows"
+    movies_dir = settings.get("movies_dir", "").rstrip("/") or f"{media_dir.rstrip('/')}/Movies"
+    archive_dir = settings.get("archive_dir", "").rstrip("/") if settings.get("archive_dir") else ""
     install_dir = settings["install_dir"].rstrip("/")
     conf_path = settings["conf_path"]
     target_home = settings["target_home"]
     state_dir = os.path.join(target_home, ".local", "state", "jellyfin-reel-sort")
+
+    existing_conf = parse_shell_kv_file(conf_path)
 
     for d in (downloads_dir, shows_dir, movies_dir, install_dir, os.path.dirname(conf_path), state_dir):
         if d:
@@ -159,7 +188,11 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
     if archive_dir:
         os.makedirs(archive_dir, exist_ok=True)
 
-    conf_updates = {
+    conf_backup = backup_file(conf_path)
+
+    log_file = settings.get("log_file") or _resolve_default_log_file(existing_conf, state_dir)
+
+    conf_updates: Dict[str, Any] = {
         "DOWNLOADS_DIR": downloads_dir,
         "MEDIA_DIR": media_dir,
         "SHOWS_DIR": shows_dir,
@@ -170,34 +203,43 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
         "SUBTITLE_LANGUAGES": settings["subtitle_languages"],
         "PYTHON_BIN": settings["python_bin"],
         "REMOTE_NAME": settings["remote_name"],
-        "JELLYFIN_URL": settings["jellyfin_url"] or "http://localhost:8096",
+        "JELLYFIN_URL": settings["jellyfin_url"] or existing_conf.get("JELLYFIN_URL", "") or "http://localhost:8096",
         "JELLYFIN_API_KEY": settings["jellyfin_api_key"],
-        "LOG_FILE": os.path.join(state_dir, "sync.log"),
-        "LOCK_FILE": "/tmp/jellyfin_reel_sort.lock",
+        "LOG_FILE": log_file,
+        "LOCK_FILE": existing_conf.get("LOCK_FILE") or "/tmp/jellyfin_reel_sort.lock",
         "SORTER_PATH": os.path.join(install_dir, "sorter.py"),
-        "SYNC_TRANSFERS": "1",
-        "SYNC_STREAMS": "4",
-        "MODEM_WARMUP": "true",
+        "SYNC_TRANSFERS": existing_conf.get("SYNC_TRANSFERS") or "1",
+        "SYNC_STREAMS": existing_conf.get("SYNC_STREAMS") or "4",
+        "MODEM_WARMUP": existing_conf.get("MODEM_WARMUP") or "true",
     }
+    if settings.get("rclone_config"):
+        conf_updates["RCLONE_CONFIG"] = settings["rclone_config"]
+
     save_config(conf_path, conf_updates)
 
+    dotenv_backup: Optional[str] = None
     if settings.get("sync_dotenv"):
         dotenv_path = os.path.join(SCRIPT_DIR, ".env")
+        existing_dotenv = parse_shell_kv_file(dotenv_path)
+        dotenv_backup = backup_file(dotenv_path)
         real_home = settings["real_home"]
         save_config(
             dotenv_path,
             {
-                "PUID": str(target_uid),
-                "PGID": str(target_gid),
-                "RENDER_GID": settings["render_gid"],
-                "TZ": settings["tz"],
-                "JELLYFIN_CONFIG": os.path.join(real_home, "Jellyfin", "config"),
-                "JELLYFIN_CACHE": os.path.join(real_home, "Jellyfin", "cache"),
+                "PUID": existing_dotenv.get("PUID") or str(target_uid),
+                "PGID": existing_dotenv.get("PGID") or str(target_gid),
+                "RENDER_GID": existing_dotenv.get("RENDER_GID") or settings["render_gid"],
+                "TZ": existing_dotenv.get("TZ") or settings["tz"],
+                "JELLYFIN_CONFIG": existing_dotenv.get("JELLYFIN_CONFIG")
+                or settings.get("jellyfin_config")
+                or os.path.join(real_home, "Jellyfin", "config"),
+                "JELLYFIN_CACHE": existing_dotenv.get("JELLYFIN_CACHE")
+                or settings.get("jellyfin_cache")
+                or os.path.join(real_home, "Jellyfin", "cache"),
                 "MEDIA_DIR": media_dir,
             },
         )
 
-    # Create symlinks into install_dir
     scripts = (
         "putsync.sh",
         "get_movie.sh",
@@ -206,6 +248,7 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
         "initial-import.sh",
         "jellyfin-docker-setup.sh",
         "reel-sort.sh",
+        "install.sh",
     )
     for s in scripts:
         src = os.path.join(SCRIPT_DIR, s)
@@ -220,6 +263,7 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
         ("get_movie.sh", "get_media.sh"),
         ("initial-import.sh", "import_media.sh"),
         ("jellyfin-docker-setup.sh", "docker-reinstall.sh"),
+        ("install.sh", "setup.sh"),
     )
     for target_s, alias_s in aliases:
         src = os.path.join(install_dir, target_s)
@@ -230,7 +274,7 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
             os.symlink(src, dst)
 
     if os.geteuid() == 0:
-        for d in (media_dir, downloads_dir, os.path.dirname(conf_path), state_dir):
+        for d in (os.path.dirname(conf_path), state_dir):
             if os.path.exists(d):
                 try:
                     os.chown(d, target_uid, target_gid)
@@ -240,11 +284,413 @@ def _apply_installation(settings: Dict[str, Any]) -> None:
             os.chown(conf_path, target_uid, target_gid)
         except OSError:
             pass
+        for s in (*scripts, *(a[1] for a in aliases)):
+            lp = os.path.join(install_dir, s)
+            if os.path.islink(lp):
+                try:
+                    os.lchown(lp, target_uid, target_gid)
+                except OSError:
+                    pass
+
+    return conf_backup, dotenv_backup
+
+
+def _volume_free_hint(path: str, volumes: List[Any]) -> str:
+    best = None
+    for v in volumes:
+        mp = v.mount_point.rstrip("/") or "/"
+        if mp == "/" or path == mp or path.startswith(mp + "/"):
+            if best is None or len(mp) > len(best.mount_point):
+                best = v
+    if best:
+        return f"on {best.mount_point} ({format_bytes(best.free)} free)"
+    return ""
+
+
+def _pick_directory_step(
+    screen: TerminalScreen,
+    theme: Theme,
+    step_title: str,
+    role: str,  # "downloads" | "media"
+    current_path: str,
+    report: PreflightReport,
+) -> Optional[str]:
+    """Multi-volume directory picker with live filesystem search & manual override."""
+    while True:
+        options: List[Tuple[str, str]] = []
+        paths_map: List[Optional[str]] = []
+        seen: set[str] = set()
+
+        def _add(p: str, desc: str) -> None:
+            clean = p.rstrip("/") or "/"
+            if clean in seen:
+                return
+            seen.add(clean)
+            vol_note = _volume_free_hint(clean, report.volumes)
+            full_desc = f"{desc}  •  {vol_note}" if vol_note else desc
+            options.append((clean, full_desc))
+            paths_map.append(clean)
+
+        if current_path:
+            _add(current_path, "[Current / Default] Existing configuration or auto-detected path")
+
+        if role == "media" and report.docker_jf and report.docker_jf.media_host_path:
+            _add(report.docker_jf.media_host_path, "[Docker /media mount] Live Jellyfin container bind mount")
+
+        for hp in report.hardlink_pairs:
+            # Suggest whichever side fits role or both
+            if role == "media":
+                if any(
+                    os.path.isdir(os.path.join(cand, sub))
+                    for cand in (hp.dir_a, hp.dir_b)
+                    for sub in ("Movies", "Shows")
+                ):
+                    for cand in (hp.dir_a, hp.dir_b):
+                        if os.path.isdir(os.path.join(cand, "Movies")) or os.path.isdir(os.path.join(cand, "Shows")):
+                            _add(cand, f"[✓ {hp.shared_count} hardlinks] Verified hardlink media root")
+                else:
+                    _add(hp.dir_a, f"[✓ {hp.shared_count} hardlinks] Active hardlink folder")
+                    _add(hp.dir_b, f"[✓ {hp.shared_count} hardlinks] Active hardlink folder")
+            else:
+                for cand in (hp.dir_a, hp.dir_b):
+                    if not (os.path.isdir(os.path.join(cand, "Movies")) or os.path.isdir(os.path.join(cand, "Shows"))):
+                        _add(cand, f"[✓ {hp.shared_count} hardlinks] Verified hardlink upload/download folder")
+
+        cands = report.downloads_candidates if role == "downloads" else report.media_candidates
+        for d in cands:
+            _add(d.path, f"[Discovered] {d.reason}")
+
+        # Always offer quick paths on additional mounted NAS volumes
+        for v in report.volumes:
+            if v.is_nas_volume:
+                if role == "downloads":
+                    for sub in ("jellyfin/upload", "jellyfin/downloads", "Jellyfin/downloads"):
+                        cand = os.path.join(v.mount_point, sub)
+                        if os.path.isdir(cand):
+                            _add(cand, f"[Volume {v.mount_point}] Existing directory")
+                else:
+                    for sub in ("media", "jellyfin/media", "Jellyfin/media"):
+                        cand = os.path.join(v.mount_point, sub)
+                        if os.path.isdir(cand):
+                            _add(cand, f"[Volume {v.mount_point}] Existing directory")
+
+        scan_idx = len(options)
+        options.append(
+            ("Search all mounted volumes for directories...", "Scans /volume*, /mnt/*, /media/*, /data/* for media & upload folders")
+        )
+        paths_map.append(None)
+
+        manual_idx = len(options)
+        options.append(
+            ("Enter custom path manually...", "Type any directory path (e.g. /volume2/jellyfin/upload)")
+        )
+        paths_map.append(None)
+
+        vol_summary = [
+            f"{theme.paint('Mounted Volumes:', theme.muted)} "
+            + ", ".join(f"{v.mount_point} ({format_bytes(v.free)} free)" for v in report.volumes[:4])
+        ]
+        if report.hardlink_pairs:
+            hp0 = report.hardlink_pairs[0]
+            vol_summary.append(
+                f"{theme.paint('Hardlink Pair:', theme.emerald)} {hp0.dir_a} ↔ {hp0.dir_b} ({hp0.shared_count} file(s))"
+            )
+
+        choice = select_menu(
+            screen,
+            "SETUP WIZARD",
+            step_title,
+            options,
+            theme,
+            selected_idx=0,
+            info_lines=vol_summary,
+        )
+        if choice is None:
+            return None
+
+        if choice == scan_idx:
+            def _rescan():
+                roots = [v.mount_point for v in report.volumes if v.is_nas_volume or v.mount_point == "/"]
+                m_dirs, d_dirs, j_dirs = scan_for_media_directories(search_roots=roots or None, max_depth=4, time_budget=10.0)
+                hl = detect_existing_hardlinks(
+                    [*(d.path for d in d_dirs), *(m.path for m in m_dirs), current_path],
+                )
+                return m_dirs, d_dirs, j_dirs, hl
+
+            res, err = run_with_spinner(
+                screen,
+                "Searching Mounted Volumes",
+                "Scanning NAS volumes for Movies, Shows, downloads & upload folders...",
+                _rescan,
+                theme,
+                banner_subtitle="SETUP WIZARD",
+            )
+            if not err and res:
+                report.media_candidates, report.downloads_candidates, report.jellyfin_config_candidates, report.hardlink_pairs = res
+            continue
+
+        if choice == manual_idx:
+            entered = modal_input(
+                screen,
+                step_title,
+                "Enter full directory path:",
+                theme,
+                default=current_path,
+                subtitle="Supports any volume path (e.g. /volume2/jellyfin/upload)",
+                validator=lambda v: "Directory path cannot be empty." if not v.strip() else None,
+            )
+            if entered is None:
+                continue
+            return os.path.expanduser(entered.strip())
+
+        return paths_map[choice]
+
+
+def _setup_putio_headless_token(
+    screen: TerminalScreen,
+    theme: Theme,
+    default_remote: str,
+    default_conf_path: str,
+    target_uid: int,
+    target_gid: int,
+) -> Optional[Tuple[str, str]]:
+    """Guided headless Put.io OAuth token setup, live API check, and rclone.conf write."""
+    modal_message(
+        screen,
+        "Generate a Put.io Token (Headless / NAS)",
+        [
+            theme.paint("On any computer with a web browser & rclone installed, run:", theme.bold, theme.white),
+            theme.paint('  rclone authorize "putio"', theme.bold, theme.cyan),
+            "",
+            "1. Log into Put.io in your browser and click Authorize.",
+            "2. Copy the JSON block (or the access_token string) printed in your terminal.",
+            "3. Paste it in the next screen — Reel Sort will verify it live!",
+        ],
+        theme,
+        kind="info",
+        button_label="Next: Paste Token",
+    )
+
+    raw_tok = modal_input(
+        screen,
+        "Paste Put.io Token",
+        "Paste JSON block or access_token string:",
+        theme,
+        subtitle='Example: {"access_token":"...","expiry":"0001-01-01T00:00:00Z"}',
+    )
+    if raw_tok is None:
+        return None
+
+    try:
+        access_tok, normalized_json = extract_putio_access_token(raw_tok)
+    except ValueError as exc:
+        modal_message(screen, "Invalid Token Format", [theme.paint(str(exc), theme.rose)], theme, kind="danger")
+        return None
+
+    ver, err = run_with_spinner(
+        screen,
+        "Verifying Put.io Token",
+        "Checking account with https://api.put.io/v2/account/info...",
+        lambda: verify_putio_token(access_tok),
+        theme,
+    )
+    if err:
+        modal_message(screen, "Verification Error", [theme.paint(str(err), theme.rose)], theme, kind="danger")
+        return None
+
+    ok, username, avail, total, err_msg = ver
+    if not ok:
+        cont = modal_confirm(
+            screen,
+            "Put.io Verification Failed",
+            [
+                theme.paint(f"API check returned: {err_msg}", theme.rose),
+                "Save token to rclone.conf anyway?",
+            ],
+            theme,
+            confirm_label="Save Anyway",
+            cancel_label="Cancel",
+            danger=True,
+        )
+        if not cont:
+            return None
+    else:
+        modal_message(
+            screen,
+            "Put.io Token Verified!",
+            [
+                theme.paint(f"✓ Authenticated as: {username}", theme.bold, theme.emerald),
+                f"Cloud Space: {format_bytes(avail)} free / {format_bytes(total)} total",
+            ],
+            theme,
+            kind="ok",
+        )
+
+    rem_name = modal_input(
+        screen,
+        "Rclone Remote Name",
+        "Enter remote name to save in rclone.conf:",
+        theme,
+        default=default_remote or "put.io",
+        validator=lambda v: "Remote name cannot be empty." if not v.strip() else None,
+    )
+    if rem_name is None:
+        return None
+
+    conf_dest = modal_input(
+        screen,
+        "rclone.conf Path",
+        "Path to write rclone configuration:",
+        theme,
+        default=default_conf_path,
+        validator=lambda v: "Path cannot be empty." if not v.strip() else None,
+    )
+    if conf_dest is None:
+        return None
+
+    write_rclone_putio_remote(conf_dest.strip(), rem_name.strip(), normalized_json, uid=target_uid, gid=target_gid)
+    return rem_name.strip(), conf_dest.strip()
+
+
+def _pick_or_setup_remote(
+    screen: TerminalScreen,
+    theme: Theme,
+    report: PreflightReport,
+    target_uid: int,
+    target_gid: int,
+) -> Optional[Tuple[str, str]]:
+    """Step 5: Dynamic rclone / Put.io remote selector, live verifier, and token generator."""
+    remotes = list(report.rclone_remotes)
+    cur_remote = report.cfg.remote_name or "put.io"
+    default_rc = (
+        report.cfg.rclone_config
+        or (remotes[0].config_path if remotes else "")
+        or ("/root/.config/rclone/rclone.conf" if os.geteuid() == 0 else os.path.join(report.target_home, ".config", "rclone", "rclone.conf"))
+    )
+
+    while True:
+        opts: List[Tuple[str, str]] = []
+        default_idx = 0
+        for idx, rr in enumerate(remotes):
+            tok_desc = f"token {rr.token_hint}" if rr.has_token else "no token"
+            cur_tag = " [Current]" if rr.name == cur_remote else ""
+            opts.append(
+                (f"{rr.name} ({rr.remote_type}){cur_tag}", f"{tok_desc}  •  {rr.config_path}")
+            )
+            if rr.name == cur_remote:
+                default_idx = idx
+
+        test_idx = len(opts)
+        opts.append(("Test an existing Put.io token live", "Verifies token against api.put.io/v2/account/info"))
+
+        gen_idx = len(opts)
+        opts.append(("Generate / paste a Put.io token (Headless NAS helper)", "Walks through `rclone authorize \"putio\"` and writes rclone.conf"))
+
+        rclone_cfg_idx = len(opts)
+        opts.append(("Run interactive `rclone config` shell", "Opens rclone's built-in configuration wizard"))
+
+        custom_idx = len(opts)
+        opts.append(("Enter custom remote name manually", f"Keep or type a remote name (current: {cur_remote})"))
+
+        sel = select_menu(
+            screen,
+            "SETUP WIZARD",
+            "Step 5/6 — Put.io & Cloud Rclone Remote",
+            opts,
+            theme,
+            selected_idx=default_idx,
+        )
+        if sel is None:
+            return None
+
+        if sel < len(remotes):
+            chosen = remotes[sel]
+            return chosen.name, chosen.config_path
+
+        if sel == test_idx:
+            putio_cands = [r for r in remotes if r.access_token]
+            if not putio_cands:
+                modal_message(
+                    screen,
+                    "No Token Found",
+                    ["No readable rclone remotes with an access_token were found."],
+                    theme,
+                    kind="warn",
+                )
+                continue
+            r_to_test = next((r for r in putio_cands if r.name == cur_remote), putio_cands[0])
+            ver, err = run_with_spinner(
+                screen,
+                f"Testing Put.io Remote '{r_to_test.name}'",
+                "Querying https://api.put.io/v2/account/info...",
+                lambda: verify_putio_token(r_to_test.access_token),
+                theme,
+            )
+            if err:
+                modal_message(screen, "Error", [theme.paint(str(err), theme.rose)], theme, kind="danger")
+            else:
+                ok, uname, avail, total, msg = ver
+                if ok:
+                    modal_message(
+                        screen,
+                        f"Put.io Remote '{r_to_test.name}' Valid",
+                        [
+                            theme.paint(f"✓ Account: {uname}", theme.bold, theme.emerald),
+                            f"Space:     {format_bytes(avail)} free / {format_bytes(total)}",
+                            f"Config:    {r_to_test.config_path}",
+                        ],
+                        theme,
+                        kind="ok",
+                    )
+                else:
+                    modal_message(
+                        screen,
+                        f"Put.io Remote '{r_to_test.name}' Failed",
+                        [theme.paint(f"✗ {msg}", theme.rose), f"Config: {r_to_test.config_path}"],
+                        theme,
+                        kind="danger",
+                    )
+            continue
+
+        if sel == gen_idx:
+            res = _setup_putio_headless_token(screen, theme, cur_remote, default_rc, target_uid, target_gid)
+            if res:
+                cur_remote, default_rc = res
+                remotes = discover_rclone_configs(target_home=report.target_home, real_home=report.real_home)
+                report.rclone_remotes = remotes
+                return cur_remote, default_rc
+            continue
+
+        if sel == rclone_cfg_idx:
+            if not shutil.which("rclone"):
+                modal_message(screen, "rclone Not Found", ["Install rclone first to run rclone config."], theme, kind="warn")
+                continue
+            with screen.suspend():
+                rc_env = dict(os.environ)
+                if default_rc:
+                    rc_env["RCLONE_CONFIG"] = default_rc
+                subprocess.run(["rclone", "config"], env=rc_env)
+            remotes = discover_rclone_configs(target_home=report.target_home, real_home=report.real_home)
+            report.rclone_remotes = remotes
+            continue
+
+        if sel == custom_idx:
+            custom_rem = modal_input(
+                screen,
+                "Custom Remote Name",
+                "Enter rclone remote name:",
+                theme,
+                default=cur_remote,
+                validator=lambda v: "Remote name cannot be empty." if not v.strip() else None,
+            )
+            if custom_rem is not None:
+                return custom_rem.strip(), report.cfg.rclone_config
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Jellyfin Reel Sort — Setup & Installer Wizard")
-    parser.add_argument("--non-interactive", "-y", "--yes", action="store_true", help="Accept defaults without TUI")
+    parser.add_argument("--check", "--audit", action="store_true", help="Read-only preflight audit (zero changes)")
+    parser.add_argument("--non-interactive", "-y", "--yes", action="store_true", help="Preserve/apply defaults without TUI")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     args = parser.parse_args(argv)
 
@@ -254,33 +700,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     target_uid = int(os.environ.get("TARGET_UID") or os.geteuid())
     target_gid = int(os.environ.get("TARGET_GID") or os.getegid())
 
-    default_dl = (
-        discover_directory(
-            [
-                os.path.join(real_home, "Jellyfin", "downloads"),
-                os.path.join(target_home, "Jellyfin", "downloads"),
-                os.path.join(target_home, "downloads"),
-                f"/volume1/home/{target_user}/Jellyfin/downloads",
-            ]
-        )
-        or os.path.join(real_home, "Jellyfin", "downloads")
-    )
-    default_media = (
-        discover_directory(
-            [
-                os.path.join(real_home, "Jellyfin", "media"),
-                os.path.join(real_home, "media"),
-                os.path.join(target_home, "Jellyfin", "media"),
-                os.path.join(target_home, "media"),
-                f"/volume1/home/{target_user}/media",
-            ]
-        )
-        or os.path.join(real_home, "Jellyfin", "media")
-    )
+    if args.check:
+        report = run_preflight_audit(target_user, target_home, SCRIPT_DIR, scan_volumes=True)
+        print(format_preflight_report(report))
+        return 0
 
-    remotes = detect_rclone_remotes()
-    default_remote = remotes[0] if remotes else "put.io"
-    jf_status = check_jellyfin_status()
     render_gid = detect_render_gid()
     tz_val = detect_timezone()
     default_install_dir = os.path.join(target_home, ".local", "bin")
@@ -292,47 +716,78 @@ def main(argv: Optional[List[str]] = None) -> int:
     py_bin = install_python_dependencies(target_user, target_home, target_uid, target_gid)
 
     if args.non_interactive or not is_tty:
+        report = run_preflight_audit(target_user, target_home, SCRIPT_DIR, scan_volumes=False)
+        cfg = report.cfg
+        conf_path = cfg.config_file or default_conf_path
+        jf_status = check_jellyfin_status(cfg.jellyfin_url)
+        dotenv_exists = bool(report.dotenv_file)
+
         settings = {
             "target_user": target_user,
             "target_home": target_home,
             "real_home": real_home,
             "target_uid": target_uid,
             "target_gid": target_gid,
-            "downloads_dir": default_dl,
-            "media_dir": default_media,
-            "cleanup_mode": "none",
-            "archive_dir": "",
-            "download_subtitles": "true",
-            "subtitle_languages": "en",
+            "downloads_dir": cfg.downloads_dir,
+            "media_dir": cfg.media_dir,
+            "shows_dir": cfg.shows_dir,
+            "movies_dir": cfg.movies_dir,
+            "cleanup_mode": cfg.cleanup_mode,
+            "archive_dir": cfg.archive_dir if cfg.cleanup_mode == "move" else "",
+            "download_subtitles": cfg.download_subtitles,
+            "subtitle_languages": cfg.subtitle_languages,
             "python_bin": py_bin,
-            "remote_name": default_remote,
-            "jellyfin_url": jf_status.url or "http://localhost:8096",
-            "jellyfin_api_key": "",
+            "remote_name": cfg.remote_name,
+            "rclone_config": cfg.rclone_config,
+            "jellyfin_url": jf_status.url or cfg.jellyfin_url or "http://localhost:8096",
+            "jellyfin_api_key": cfg.jellyfin_api_key,
+            "log_file": cfg.log_file,
             "install_dir": default_install_dir,
-            "conf_path": default_conf_path,
+            "conf_path": conf_path,
             "render_gid": render_gid,
             "tz": tz_val,
-            "sync_dotenv": True,
+            "sync_dotenv": not dotenv_exists,
         }
-        _apply_installation(settings)
-        print(f"\n[+] Installation complete! Config written to {default_conf_path}")
+        conf_bak, _ = _apply_installation(settings)
+        print(f"\n[+] Installation complete! Config saved to {conf_path}")
+        if conf_bak:
+            print(f"    Backup created: {conf_bak}")
         print(f"    Run '{default_install_dir}/reel-sort.sh' or '{default_install_dir}/delete.sh' to begin.")
         return 0
 
     with TerminalScreen() as screen:
+        report, err = run_with_spinner(
+            screen,
+            "Discovering Existing NAS Setup",
+            "Scanning volumes, Docker mounts, hardlinks, symlinks, cron & rclone...",
+            lambda: run_preflight_audit(target_user, target_home, SCRIPT_DIR, scan_volumes=True),
+            theme,
+            banner_subtitle="SETUP WIZARD",
+        )
+        if err:
+            modal_message(screen, "Discovery Error", [theme.paint(str(err), theme.rose)], theme, kind="danger")
+            return 1
+
+        cfg = report.cfg
+        conf_path = cfg.config_file or default_conf_path
+        jf_status = check_jellyfin_status(cfg.jellyfin_url)
+
+        home_note = f"{target_home} → {real_home} (NAS symlink)" if report.home_is_symlink else real_home
         diag_lines = [
             f"{theme.paint('Target User:', theme.muted)}     {theme.paint(target_user, theme.bold, theme.emerald)} (UID {target_uid}, GID {target_gid})",
-            f"{theme.paint('Real Home Path:', theme.muted)}  {real_home}",
-            f"{theme.paint('Python Runtime:', theme.muted)}  {py_bin}",
-            f"{theme.paint('Rclone Remotes:', theme.muted)}  {', '.join(remotes) if remotes else 'None detected'}",
-            f"{theme.paint('Jellyfin Status:', theme.muted)} {theme.paint(jf_status.url + ' (Online)', theme.emerald) if jf_status.online else theme.paint('Not detected on localhost', theme.amber)}",
-            f"{theme.paint('GPU Render GID:', theme.muted)}  {render_gid}  |  Timezone: {tz_val}",
+            f"{theme.paint('Home Path:', theme.muted)}       {home_note}",
+            f"{theme.paint('Existing Config:', theme.muted)} {conf_path if report.config_file else 'None (new install)'}",
+            f"{theme.paint('Docker Jellyfin:', theme.muted)} {theme.paint(report.docker_jf.status + ' (' + (report.docker_jf.media_host_path or '/media') + ')', theme.emerald) if report.docker_jf else 'Not detected'}",
+            f"{theme.paint('Volumes Found:', theme.muted)}   {len(report.volumes)} mounted  |  Hardlink pairs: {len(report.hardlink_pairs)}",
+            f"{theme.paint('Symlinks / Cron:', theme.muted)} {len(report.symlinks)} symlink(s)  |  {len(report.cron_entries)} cron job(s)",
+            f"{theme.paint('Rclone Remotes:', theme.muted)}  {', '.join(r.name for r in report.rclone_remotes) if report.rclone_remotes else 'None detected'}",
+            f"{theme.paint('Active Sync:', theme.muted)}     {theme.paint('PID ' + report.active_lock_pid + ' running (safe, will not interrupt)', theme.amber) if report.active_lock_pid else theme.paint('Idle', theme.emerald)}",
         ]
 
         proceed = modal_confirm(
             screen,
-            "Jellyfin Reel Sort — System Diagnostics & Setup",
-            diag_lines + ["", "Ready to configure your media paths, remote, and Jellyfin integration?"],
+            "Jellyfin Reel Sort — Zero-Downtime Setup & Discovery",
+            diag_lines + ["", "Existing config, API keys, Docker containers & active cron jobs will be preserved."],
             theme,
             confirm_label="Start Wizard",
             cancel_label="Exit",
@@ -341,31 +796,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not proceed:
             return 0
 
-        downloads_dir = modal_input(
+        downloads_dir = _pick_directory_step(
             screen,
-            "Step 1/6 — Downloads Directory",
-            "Enter Downloads / Ingest Staging Directory:",
             theme,
-            default=default_dl,
-            subtitle="Raw cloud downloads land here before hardlinking.",
-            validator=lambda v: "Directory path cannot be empty." if not v.strip() else None,
+            "Step 1/6 — Downloads / Upload Ingest Directory",
+            "downloads",
+            cfg.downloads_dir,
+            report,
         )
         if downloads_dir is None:
             return 0
-        downloads_dir = os.path.expanduser(downloads_dir.strip())
 
-        media_dir = modal_input(
+        default_media = cfg.media_dir
+        if not report.config_file and report.docker_jf and report.docker_jf.media_host_path:
+            default_media = report.docker_jf.media_host_path
+
+        media_dir = _pick_directory_step(
             screen,
-            "Step 2/6 — Media Library Directory",
-            "Enter Jellyfin Media Root Directory:",
             theme,
-            default=default_media,
-            subtitle="Must be on the SAME partition as Downloads for zero-space hardlinks.",
-            validator=lambda v: "Directory path cannot be empty." if not v.strip() else None,
+            "Step 2/6 — Jellyfin Media Root Directory",
+            "media",
+            default_media,
+            report,
         )
         if media_dir is None:
             return 0
-        media_dir = os.path.expanduser(media_dir.strip())
 
         fs_ok, fs_msg = same_filesystem(downloads_dir, media_dir)
         if not fs_ok:
@@ -374,7 +829,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "Cross-Filesystem Warning",
                 [
                     theme.paint(f"⚠ {fs_msg}", theme.amber),
-                    "Hardlinks will fail across different mount points unless you put both on the same partition.",
+                    "Hardlinks require both folders on the same volume/partition (e.g. both on /volume1 or both on /volume2).",
                 ],
                 theme,
                 confirm_label="Continue Anyway",
@@ -384,9 +839,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not cont:
                 return 0
 
+        cleanup_modes = ("none", "delete", "move")
+        cleanup_idx_default = cleanup_modes.index(cfg.cleanup_mode) if cfg.cleanup_mode in cleanup_modes else 0
         cleanup_idx = select_menu(
             screen,
-            "INSTALLER WIZARD",
+            "SETUP WIZARD",
             "Step 3/6 — Cleanup Mode After Linking",
             [
                 ("none (Recommended)", "Keep original downloads intact for rclone --size-only & seeding."),
@@ -394,116 +851,120 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ("move", "Move processed source files into a separate archive folder."),
             ],
             theme,
-            selected_idx=0,
+            selected_idx=cleanup_idx_default,
         )
         if cleanup_idx is None:
             return 0
-        cleanup_mode = ("none", "delete", "move")[cleanup_idx]
+        cleanup_mode = cleanup_modes[cleanup_idx]
 
         archive_dir = ""
         if cleanup_mode == "move":
-            archive_dir = modal_input(
+            archive_in = modal_input(
                 screen,
                 "Step 3b — Archive Directory",
                 "Enter archive directory for processed files:",
                 theme,
-                default=os.path.join(real_home, "Jellyfin", "processed"),
+                default=cfg.archive_dir or os.path.join(real_home, "Jellyfin", "processed"),
             )
-            if archive_dir is None:
+            if archive_in is None:
                 return 0
-            archive_dir = os.path.expanduser(archive_dir.strip())
+            archive_dir = os.path.expanduser(archive_in.strip())
 
         sub_idx = select_menu(
             screen,
-            "INSTALLER WIZARD",
+            "SETUP WIZARD",
             "Step 4/6 — Automatic Subtitle Downloads",
             [
                 ("Enable Automatic Subtitles (Recommended)", "Fetch missing subtitles via Subliminal providers."),
                 ("Disable Online Subtitles", "Fast mode: still links packaged .srt/.vtt subtitles."),
             ],
             theme,
-            selected_idx=0,
+            selected_idx=0 if cfg.enable_subtitles else 1,
         )
         if sub_idx is None:
             return 0
         download_subs = "true" if sub_idx == 0 else "false"
-        sub_langs = "en"
+        sub_langs = cfg.subtitle_languages or "en"
         if sub_idx == 0:
             lang_in = modal_input(
                 screen,
                 "Subtitle Languages",
                 "Enter comma-separated language codes:",
                 theme,
-                default="en",
+                default=sub_langs,
                 subtitle="Examples: en, es, fr",
             )
             if lang_in is None:
                 return 0
             sub_langs = lang_in.strip() or "en"
 
-        # Step 5: Rclone remote
-        remote_opts = [(r, "Detected rclone remote") for r in remotes]
-        remote_opts.append(("Custom Remote Name...", "Enter a different rclone remote name manually"))
-        r_idx = select_menu(
-            screen,
-            "INSTALLER WIZARD",
-            "Step 5/6 — Cloud Rclone Remote",
-            remote_opts,
-            theme,
-            selected_idx=0,
-        )
-        if r_idx is None:
+        remote_res = _pick_or_setup_remote(screen, theme, report, target_uid, target_gid)
+        if remote_res is None:
             return 0
-        if r_idx == len(remote_opts) - 1:
-            custom_rem = modal_input(
-                screen,
-                "Custom Remote Name",
-                "Enter rclone remote name:",
-                theme,
-                default=default_remote,
-            )
-            if custom_rem is None:
-                return 0
-            remote_name = custom_rem.strip() or "put.io"
-        else:
-            remote_name = remotes[r_idx]
+        remote_name, rclone_conf_path = remote_res
 
-        # Step 6: Jellyfin API key & install paths
         jf_key = modal_input(
             screen,
             "Step 6/6 — Jellyfin API Key (Optional)",
             "Enter Jellyfin API key for auto-refresh (or leave blank):",
             theme,
-            default="",
-            subtitle=f"Server: {jf_status.url or 'http://localhost:8096'}  (Dashboard → API Keys)",
+            default=cfg.jellyfin_api_key,
+            subtitle=f"Server: {jf_status.url or cfg.jellyfin_url or 'http://localhost:8096'}  (Dashboard → API Keys)",
         )
         if jf_key is None:
             return 0
+
+        sync_dotenv = True
+        if report.dotenv_file:
+            env_choice = select_menu(
+                screen,
+                "SETUP WIZARD",
+                "Existing Docker .env Detected",
+                [
+                    ("Keep existing .env untouched (Recommended)", f"Preserves {report.dotenv_file} (PUID/PGID, paths, zero Docker changes)"),
+                    ("Update .env MEDIA_DIR (creates .bak backup)", "Updates MEDIA_DIR while keeping existing PUID/PGID/CONFIG/CACHE"),
+                ],
+                theme,
+                selected_idx=0,
+            )
+            if env_choice is None:
+                return 0
+            sync_dotenv = env_choice == 1
+
+        # Preserve Shows/Movies subfolder names if customized & existing under media_dir
+        shows_dir = cfg.shows_dir if (cfg.shows_dir and cfg.media_dir == media_dir) else os.path.join(media_dir, "Shows")
+        movies_dir = cfg.movies_dir if (cfg.movies_dir and cfg.media_dir == media_dir) else os.path.join(media_dir, "Movies")
+
+        existing_conf_map = parse_shell_kv_file(conf_path)
+        state_dir = os.path.join(target_home, ".local", "state", "jellyfin-reel-sort")
+        log_file = cfg.log_file or _resolve_default_log_file(existing_conf_map, state_dir)
 
         summary_lines = [
             f"User:        {target_user} ({target_uid}:{target_gid})",
             f"Downloads:   {downloads_dir}",
             f"Media Root:  {media_dir}",
+            f"Same FS:     {'Yes (hardlinks OK)' if fs_ok else 'No (cross-device warning)'}",
             f"Cleanup:     {cleanup_mode}",
             f"Subtitles:   {download_subs} ({sub_langs})",
-            f"Remote:      {remote_name}",
-            f"Config File: {default_conf_path}",
-            f"Install Dir: {default_install_dir}",
-            f"Docker .env: Update {os.path.join(SCRIPT_DIR, '.env')}",
+            f"Remote:      {remote_name}" + (f" ({rclone_conf_path})" if rclone_conf_path else ""),
+            f"API Key:     {_mask_secret(jf_key.strip())}",
+            f"Log File:    {log_file}",
+            f"Config File: {conf_path}",
+            f"Docker .env: {'Update (with backup)' if sync_dotenv else 'Keep untouched'}",
         ]
         ok = modal_confirm(
             screen,
-            "Confirm Installation",
+            "Confirm Configuration",
             summary_lines,
             theme,
-            confirm_label="Install & Write Config",
+            confirm_label="Save Config & Symlinks",
             cancel_label="Cancel",
             default_confirm=True,
         )
         if not ok:
             return 0
 
-        _apply_installation(
+        conf_bak, env_bak = _apply_installation(
             {
                 "target_user": target_user,
                 "target_home": target_home,
@@ -512,35 +973,51 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "target_gid": target_gid,
                 "downloads_dir": downloads_dir,
                 "media_dir": media_dir,
+                "shows_dir": shows_dir,
+                "movies_dir": movies_dir,
                 "cleanup_mode": cleanup_mode,
                 "archive_dir": archive_dir,
                 "download_subtitles": download_subs,
                 "subtitle_languages": sub_langs,
                 "python_bin": py_bin,
                 "remote_name": remote_name,
-                "jellyfin_url": jf_status.url or "http://localhost:8096",
+                "rclone_config": rclone_conf_path,
+                "jellyfin_url": jf_status.url or cfg.jellyfin_url or "http://localhost:8096",
                 "jellyfin_api_key": jf_key.strip(),
+                "log_file": log_file,
                 "install_dir": default_install_dir,
-                "conf_path": default_conf_path,
+                "conf_path": conf_path,
                 "render_gid": render_gid,
                 "tz": tz_val,
-                "sync_dotenv": True,
+                "jellyfin_config": report.docker_jf.config_host_path if report.docker_jf else "",
+                "jellyfin_cache": report.docker_jf.cache_host_path if report.docker_jf else "",
+                "sync_dotenv": sync_dotenv,
             }
         )
 
         done_lines = [
-            theme.paint("Installation Complete!", theme.bold, theme.emerald),
-            f"Config saved: {default_conf_path}",
+            theme.paint("Setup Complete (Zero Downtime)!", theme.bold, theme.emerald),
+            f"Config saved: {conf_path}",
             f"Symlinked in: {default_install_dir}",
-            "",
-            theme.paint("Quick Commands:", theme.bold, theme.cyan),
-            "  reel-sort.sh          All-in-one control dashboard",
-            "  delete.sh             Magic Janitor cleanup TUI",
-            "  get_movie.sh          Cloud media downloader TUI",
-            "  initial-import.sh     Bulk local hardlink wizard",
-            "",
-            theme.paint("Cron (every 5m):", theme.muted) + f" */5 * * * * {default_install_dir}/putsync.sh >/dev/null 2>&1",
         ]
+        if conf_bak:
+            done_lines.append(f"Config backup: {truncate_ansi(conf_bak, 62)}")
+        if env_bak:
+            done_lines.append(f".env backup:   {truncate_ansi(env_bak, 62)}")
+        done_lines.extend(
+            [
+                "",
+                theme.paint("Quick Commands:", theme.bold, theme.cyan),
+                "  reel-sort.sh   |  delete.sh   |  get_movie.sh   |  initial-import.sh",
+            ]
+        )
+        if report.cron_entries:
+            done_lines.append(theme.paint(f"Active cron preserved: {len(report.cron_entries)} job(s)", theme.emerald))
+        else:
+            done_lines.append(
+                theme.paint("Cron (every 15m):", theme.muted)
+                + f" */15 * * * * {SCRIPT_DIR}/putsync.sh >> {log_file} 2>&1"
+            )
         modal_message(screen, "Setup Complete", done_lines, theme, kind="ok")
     return 0
 

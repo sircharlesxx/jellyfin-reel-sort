@@ -71,6 +71,13 @@ def _escape_rclone_glob(text: str) -> str:
     return re.sub(r"([\\*?\[\]{}])", r"\\\1", text)
 
 
+def _rclone_env(cfg: ReelConfig) -> Dict[str, str]:
+    env = dict(os.environ)
+    if cfg.rclone_config:
+        env["RCLONE_CONFIG"] = cfg.rclone_config
+    return env
+
+
 def fetch_remote_videos(cfg: ReelConfig) -> Tuple[List[RemoteVideo], str]:
     """Fetch remote video files via rclone lsjson --recursive --files-only."""
     if not shutil.which("rclone"):
@@ -82,6 +89,7 @@ def fetch_remote_videos(cfg: ReelConfig) -> Tuple[List[RemoteVideo], str]:
             capture_output=True,
             text=True,
             timeout=60,
+            env=_rclone_env(cfg),
         )
     except subprocess.TimeoutExpired:
         return [], f"Timed out querying remote '{cfg.remote_name}'"
@@ -394,7 +402,8 @@ class GetMediaApp:
                         if multi_supported:
                             cmd.extend(["--multi-thread-streams", str(conc)])
 
-                        proc = subprocess.Popen(cmd)
+                        rc_env = _rclone_env(self.cfg)
+                        proc = subprocess.Popen(cmd, env=rc_env)
                         try:
                             with open(rclone_pid_file, "w", encoding="ascii") as pf:
                                 pf.write(f"{proc.pid}\n")
@@ -432,6 +441,7 @@ class GetMediaApp:
                                 ],
                                 capture_output=True,
                                 text=True,
+                                env=rc_env,
                             )
 
                     # Align ownership when running as root
@@ -495,6 +505,7 @@ class GetMediaApp:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                env=_rclone_env(self.cfg),
             )
             if proc.returncode != 0:
                 return None

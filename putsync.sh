@@ -80,6 +80,7 @@ if [ "$STATUS_ONLY" -eq 1 ]; then
     echo "=== Jellyfin Reel Sort Pipeline Status ==="
     echo "  Config File:   ${CONFIG_FILE:-Defaults}"
     echo "  Remote:        $REMOTE_NAME"
+    echo "  Rclone Config: ${RCLONE_CONFIG:-default}"
     echo "  Downloads Dir: $DOWNLOADS_DIR"
     echo "  Media Dir:     $MEDIA_DIR"
     echo "  Lock File:     $LOCK_FILE"
@@ -101,11 +102,10 @@ if ! acquire_sync_lock nonblock; then
 fi
 trap 'release_sync_lock' EXIT INT TERM
 
-# Basic log rotation — keep log under 50MB
+# Basic log rotation (copytruncate) — keep log under 50MB without breaking open cron/tail FDs
 LOG_MAX_BYTES=52428800
 if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt "$LOG_MAX_BYTES" ]; then
-    mv "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
-    : > "$LOG_FILE" 2>/dev/null || true
+    cp "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null && : > "$LOG_FILE" 2>/dev/null || true
 fi
 
 log() {

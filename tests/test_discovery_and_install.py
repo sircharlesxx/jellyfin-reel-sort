@@ -1,0 +1,223 @@
+"""Tests for lib/discovery.py, multi-volume discovery, Put.io token helpers, and zero-downtime setup."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+
+from lib.config import load_config, parse_shell_kv_file
+from lib.discovery import (
+    detect_existing_hardlinks,
+    discover_mounted_volumes,
+    discover_rclone_configs,
+    extract_putio_access_token,
+    format_preflight_report,
+    run_preflight_audit,
+    scan_for_media_directories,
+    write_rclone_putio_remote,
+)
+import sorter
+from tui import install_tui
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class TestDiscoveryAndInstall(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="jrs_disc_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_discover_mounted_volumes_filters_pseudo_mounts(self) -> None:
+        vol1 = os.path.join(self.tmp, "volume1")
+        vol2 = os.path.join(self.tmp, "volume2")
+        os.makedirs(vol1, exist_ok=True)
+        os.makedirs(vol2, exist_ok=True)
+
+        mounts_path = os.path.join(self.tmp, "mounts")
+        with open(mounts_path, "w", encoding="utf-8") as f:
+            f.write(
+                f"proc /proc proc rw 0 0\n"
+                f"tmpfs /run tmpfs rw 0 0\n"
+                f"overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0\n"
+                f"/dev/sda1 {vol1} btrfs rw 0 0\n"
+                f"/dev/sdb1 {vol2} ext4 rw 0 0\n"
+                f"/dev/nvme0n1p2 / ext4 rw 0 0\n"
+            )
+
+        vols = discover_mounted_volumes(mounts_file=mounts_path)
+        mps = [v.mount_point for v in vols]
+        self.assertIn(vol1, mps)
+        self.assertIn(vol2, mps)
+        self.assertIn("/", mps)
+        self.assertNotIn("/proc", mps)
+        self.assertNotIn("/run", mps)
+
+    def test_scan_multi_volume_and_hardlinks(self) -> None:
+        vol2 = os.path.join(self.tmp, "volume2")
+        upload_dir = os.path.join(vol2, "jellyfin", "upload")
+        media_dir = os.path.join(vol2, "media")
+        movies_dir = os.path.join(media_dir, "Movies", "Inception (2010)")
+        shows_dir = os.path.join(media_dir, "Shows")
+        os.makedirs(upload_dir, exist_ok=True)
+        os.makedirs(movies_dir, exist_ok=True)
+        os.makedirs(shows_dir, exist_ok=True)
+
+        src_vid = os.path.join(upload_dir, "Inception.2010.2160p.mkv")
+        with open(src_vid, "wb") as f:
+            f.truncate(2 * 1024 * 1024)
+        dst_vid = os.path.join(movies_dir, "Inception (2010).mkv")
+        os.link(src_vid, dst_vid)
+
+        media_cands, dl_cands, _ = scan_for_media_directories(search_roots=[vol2], max_depth=4)
+        self.assertIn(media_dir, [d.path for d in media_cands])
+        self.assertIn(upload_dir, [d.path for d in dl_cands])
+
+        pairs = detect_existing_hardlinks([upload_dir, media_dir])
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0].shared_count, 1)
+        self.assertEqual({pairs[0].dir_a, pairs[0].dir_b}, {upload_dir, media_dir})
+
+    def test_putio_token_parse_discover_and_write(self) -> None:
+        tok1, norm1 = extract_putio_access_token("MYSECRETTOKEN12345")
+        self.assertEqual(tok1, "MYSECRETTOKEN12345")
+        self.assertIn('"access_token":"MYSECRETTOKEN12345"', norm1)
+
+        pasted_block = (
+            "Paste the following into your remote machine\n--->\n"
+            '{"access_token":"TOK_FROM_JSON_9999","expiry":"0001-01-01T00:00:00Z"}\n<---\n'
+        )
+        tok2, norm2 = extract_putio_access_token(pasted_block)
+        self.assertEqual(tok2, "TOK_FROM_JSON_9999")
+        self.assertIn('"access_token":"TOK_FROM_JSON_9999"', norm2)
+
+        with self.assertRaises(ValueError):
+            extract_putio_access_token("")
+
+        rclone_conf = os.path.join(self.tmp, "rclone", "rclone.conf")
+        os.makedirs(os.path.dirname(rclone_conf), exist_ok=True)
+        with open(rclone_conf, "w", encoding="utf-8") as f:
+            f.write("[gdrive]\ntype = drive\n\n")
+
+        write_rclone_putio_remote(rclone_conf, "put.io", norm2)
+        mode = stat.S_IMODE(os.stat(rclone_conf).st_mode)
+        self.assertEqual(mode, 0o600)
+
+        old_rc = os.environ.get("RCLONE_CONFIG")
+        os.environ["RCLONE_CONFIG"] = rclone_conf
+        try:
+            remotes = discover_rclone_configs(target_home=self.tmp, real_home=self.tmp)
+        finally:
+            if old_rc is None:
+                os.environ.pop("RCLONE_CONFIG", None)
+            else:
+                os.environ["RCLONE_CONFIG"] = old_rc
+
+        putio_r = [r for r in remotes if r.name == "put.io"]
+        self.assertEqual(len(putio_r), 1)
+        self.assertEqual(putio_r[0].remote_type, "putio")
+        self.assertTrue(putio_r[0].has_token)
+        self.assertEqual(putio_r[0].token_hint, "****9999")
+        self.assertEqual(putio_r[0].access_token, "TOK_FROM_JSON_9999")
+        self.assertTrue(any(r.name == "gdrive" for r in remotes))
+
+    def test_zero_downtime_rerun_preserves_existing_conf_and_volume2_flow(self) -> None:
+        fake_home = os.path.join(self.tmp, "home", "nasuser")
+        vol2_upload = os.path.join(self.tmp, "volume2", "jellyfin", "upload")
+        vol2_media = os.path.join(self.tmp, "volume2", "media")
+        install_dir = os.path.join(fake_home, ".local", "bin")
+        conf_path = os.path.join(fake_home, ".config", "jellyfin-reel-sort.conf")
+        rclone_conf = os.path.join(self.tmp, "rclone.conf")
+        os.makedirs(vol2_upload, exist_ok=True)
+        os.makedirs(vol2_media, exist_ok=True)
+        os.makedirs(os.path.dirname(conf_path), exist_ok=True)
+
+        with open(rclone_conf, "w", encoding="utf-8") as f:
+            f.write('[put.io]\ntype = putio\ntoken = {"access_token":"TESTTOK1234"}\n')
+
+        with open(conf_path, "w", encoding="utf-8") as f:
+            f.write(
+                'JELLYFIN_API_KEY="existing-secret-key"\n'
+                'LOG_FILE="/var/log/jellyfin-reel-sort.log"\n'
+                'SYNC_STREAMS="8"\n'
+                'MODEM_WARMUP="false"\n'
+            )
+
+        settings = {
+            "target_user": "nasuser",
+            "target_home": fake_home,
+            "real_home": fake_home,
+            "target_uid": os.getuid(),
+            "target_gid": os.getgid(),
+            "downloads_dir": vol2_upload,
+            "media_dir": vol2_media,
+            "shows_dir": os.path.join(vol2_media, "Shows"),
+            "movies_dir": os.path.join(vol2_media, "Movies"),
+            "cleanup_mode": "none",
+            "archive_dir": "",
+            "download_subtitles": "false",
+            "subtitle_languages": "en",
+            "python_bin": os.path.realpath(shutil.which("python3") or "python3"),
+            "remote_name": "put.io",
+            "rclone_config": rclone_conf,
+            "jellyfin_url": "http://localhost:8096",
+            "jellyfin_api_key": "existing-secret-key",
+            "log_file": "/var/log/jellyfin-reel-sort.log",
+            "install_dir": install_dir,
+            "conf_path": conf_path,
+            "render_gid": "105",
+            "tz": "America/Chicago",
+            "sync_dotenv": False,
+        }
+        conf_bak, env_bak = install_tui._apply_installation(settings)
+        self.assertIsNotNone(conf_bak)
+        self.assertTrue(os.path.isfile(conf_bak))
+        self.assertIsNone(env_bak)
+
+        saved = parse_shell_kv_file(conf_path)
+        self.assertEqual(saved["JELLYFIN_API_KEY"], "existing-secret-key")
+        self.assertEqual(saved["LOG_FILE"], "/var/log/jellyfin-reel-sort.log")
+        self.assertEqual(saved["SYNC_STREAMS"], "8")
+        self.assertEqual(saved["MODEM_WARMUP"], "false")
+        self.assertEqual(saved["DOWNLOADS_DIR"], vol2_upload)
+        self.assertEqual(saved["RCLONE_CONFIG"], rclone_conf)
+        self.assertTrue(os.path.islink(os.path.join(install_dir, "setup.sh")))
+        self.assertTrue(os.path.islink(os.path.join(install_dir, "reel-sort.sh")))
+
+        # Verify custom /volume2/jellyfin/upload flows cleanly through lib/common.sh -> sorter.py
+        vid = os.path.join(vol2_upload, "Arrival.2016.1080p.mkv")
+        with open(vid, "wb") as f:
+            f.truncate(2 * 1024 * 1024)
+        old_ts = time.time() - 120
+        os.utime(vid, (old_ts, old_ts))
+
+        common_sh = os.path.join(REPO_ROOT, "lib", "common.sh")
+        cmd = (
+            f'export JELLYFIN_SORT_CONFIG="{conf_path}"; '
+            f'source "{common_sh}"; '
+            f'detect_target_user "{REPO_ROOT}"; '
+            f'load_reel_config "{REPO_ROOT}"; '
+            f'python3 "{os.path.join(REPO_ROOT, "sorter.py")}" --no-subs --quiet'
+        )
+        proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        dest_mov = os.path.join(vol2_media, "Movies", "Arrival (2016)", "Arrival (2016).mkv")
+        self.assertTrue(os.path.isfile(dest_mov))
+        self.assertTrue(os.path.samefile(vid, dest_mov))
+
+    def test_preflight_report_format(self) -> None:
+        report = run_preflight_audit("testuser", self.tmp, REPO_ROOT, scan_volumes=False)
+        txt = format_preflight_report(report)
+        self.assertIn("Read-Only Preflight Audit", txt)
+        self.assertIn("Active Hardlink Pairs Detected", txt)
+        self.assertIn("Rclone / Put.io Remotes", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,7 +87,7 @@ Once installed, these easy commands are available to use from anywhere on your s
 | 📦 `initial-import.sh` | **The Organizer:** Guided TUI wizard to sort & hardlink existing downloads into Jellyfin (`--fast`, `--with-subs`, `--dry-run`, `--yes`). |
 | 🗑️ `delete.sh` | **The Magic Janitor:** Split-pane TUI with ASCII art, tabs (`Movies`, `TV Shows`, `All Media`, `Orphans`), exact inode matching, Season/Episode drill-down, live filter, disk bar, and `--dry-run`! |
 | 🐳 `jellyfin-docker-setup.sh` | **The Installer:** Guided TUI to setup or repair a Jellyfin container with Intel QuickSync & real NAS paths. |
-| ⚙️ `install.sh` | **The Setup Wizard:** Interactive TUI setup for paths, dependencies, rclone remote, and `.env` / config sync. |
+| ⚙️ `install.sh` (`setup.sh`) | **The Setup Wizard:** Zero-downtime TUI setup that auto-discovers mounted NAS volumes (`/volume1`, `/volume2`, etc.), existing hardlinks/symlinks, Docker mounts, and Put.io tokens. Supports `--check` read-only audit. |
 
 > 💡 **Tip:** We automatically create shortcuts in `~/.local/bin/`, so you can run `reel-sort.sh`, `delete.sh`, or `get_movie.sh` from anywhere!
 
@@ -109,7 +109,13 @@ Everything lives in this folder. Future updates are just `git pull` from inside 
 
 ### Step 2 — Run the Setup Wizard (or configure `.env` manually)
 
-You can run the guided TUI installer directly:
+You can run a read-only preflight audit first (zero file changes, zero downtime):
+
+```bash
+./install.sh --check
+```
+
+Then run the guided TUI installer (`install.sh` or `setup.sh`) — on existing setups it preserves your `.env`, API keys, active Docker containers, and cron jobs automatically while creating `.bak` backups:
 
 ```bash
 ./install.sh
@@ -441,6 +447,7 @@ Want to peek under the hood? You can edit `~/.config/jellyfin-reel-sort.conf` to
 | `CLEANUP_MODE` | Should we delete the raw download after linking? (`none`, `delete`, or `move`) | `none` (saves the file for seeding) |
 | `DOWNLOAD_SUBTITLES` | Automatically fetch subtitles for your media? | `true` |
 | `MODEM_WARMUP` | Run 5s speed warm-up + 15s cool-off before `putsync.sh`? (`true`/`false`) | `true` |
+| `RCLONE_CONFIG` | Explicit path to `rclone.conf` (auto-detected if omitted) | auto-detected |
 
 ---
 

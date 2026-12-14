@@ -58,8 +58,17 @@ detect_target_user() {
     fi
 
     if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
+        if [ -n "$script_dir" ] && [[ "$script_dir" =~ ^(/volume[^/]+)?/home/([^/]+) ]]; then
+            local path_user="${BASH_REMATCH[2]}"
+            if [ -n "$path_user" ] && [ "$path_user" != "root" ] && id "$path_user" >/dev/null 2>&1; then
+                TARGET_USER="$path_user"
+            fi
+        fi
+    fi
+
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
         local conf cand
-        for conf in /home/*/.config/jellyfin-reel-sort.conf; do
+        for conf in /home/*/.config/jellyfin-reel-sort.conf /volume*/home/*/.config/jellyfin-reel-sort.conf; do
             if [ -f "$conf" ]; then
                 cand="$(basename "$(dirname "$(dirname "$conf")")")"
                 if id "$cand" >/dev/null 2>&1; then
@@ -128,7 +137,7 @@ load_reel_config() {
     local -a _override_keys=(
         DOWNLOADS_DIR MEDIA_DIR SHOWS_DIR MOVIES_DIR CLEANUP_MODE ARCHIVE_DIR
         DOWNLOAD_SUBTITLES SUBTITLE_LANGUAGES SUBTITLE_PROVIDERS SUBTITLE_DELAY
-        ENABLE_SUBTITLES PYTHON_BIN REMOTE_NAME JELLYFIN_URL JELLYFIN_API_KEY
+        ENABLE_SUBTITLES PYTHON_BIN REMOTE_NAME RCLONE_CONFIG JELLYFIN_URL JELLYFIN_API_KEY
         LOG_FILE LOCK_FILE SORTER_PATH SYNC_TRANSFERS SYNC_STREAMS
         SYNC_RETRIES SYNC_LOW_LEVEL_RETRIES MODEM_WARMUP
         PUID PGID RENDER_GID TZ JELLYFIN_CONFIG JELLYFIN_CACHE
@@ -147,11 +156,13 @@ load_reel_config() {
         found_cfg="$JELLYFIN_SORT_CONFIG"
     elif [ -f "$TARGET_HOME/.config/jellyfin-reel-sort.conf" ]; then
         found_cfg="$TARGET_HOME/.config/jellyfin-reel-sort.conf"
+    elif [ -n "${TARGET_REAL_HOME:-}" ] && [ -f "$TARGET_REAL_HOME/.config/jellyfin-reel-sort.conf" ]; then
+        found_cfg="$TARGET_REAL_HOME/.config/jellyfin-reel-sort.conf"
     elif [ -f "/etc/jellyfin-reel-sort.conf" ]; then
         found_cfg="/etc/jellyfin-reel-sort.conf"
     else
         local candidate
-        for candidate in /home/*/.config/jellyfin-reel-sort.conf; do
+        for candidate in /home/*/.config/jellyfin-reel-sort.conf /volume*/home/*/.config/jellyfin-reel-sort.conf; do
             if [ -f "$candidate" ]; then
                 found_cfg="$candidate"
                 break
@@ -243,6 +254,20 @@ load_reel_config() {
     else
         SORTER_SCRIPT="${SORTER_PATH:-sorter.py}"
     fi
+
+    export DOWNLOADS_DIR MEDIA_DIR SHOWS_DIR MOVIES_DIR
+    export ARCHIVE_DIR="${ARCHIVE_DIR:-}"
+    export CLEANUP_MODE DOWNLOAD_SUBTITLES SUBTITLE_LANGUAGES
+    export REMOTE_NAME JELLYFIN_URL JELLYFIN_API_KEY
+    export LOCK_FILE MODEM_WARMUP
+    export LOG_FILE="${LOG_FILE:-}"
+    export RCLONE_CONFIG="${RCLONE_CONFIG:-}"
+    export JELLYFIN_CONFIG="${JELLYFIN_CONFIG:-}"
+    export JELLYFIN_CACHE="${JELLYFIN_CACHE:-}"
+    export PUID="${PUID:-}"
+    export PGID="${PGID:-}"
+    export RENDER_GID="${RENDER_GID:-}"
+    export TZ="${TZ:-}"
 }
 
 # Resolve Python interpreter (explicit PYTHON_BIN -> app venv -> repo .venv -> system python3).
@@ -271,10 +296,16 @@ detect_rclone_config() {
 
     local owner_home="${CONFIG_OWNER_HOME:-${TARGET_HOME:-$HOME}}"
     local -a candidates=(
+        "/root/.config/rclone/rclone.conf"
         "$HOME/.config/rclone/rclone.conf"
         "$owner_home/.config/rclone/rclone.conf"
-        "/root/.config/rclone/rclone.conf"
+        "${TARGET_REAL_HOME:-$owner_home}/.config/rclone/rclone.conf"
+        "/etc/rclone/rclone.conf"
     )
+    local glob_c
+    for glob_c in /home/*/.config/rclone/rclone.conf /volume*/home/*/.config/rclone/rclone.conf; do
+        [ -f "$glob_c" ] && candidates+=("$glob_c")
+    done
     local c
     for c in "${candidates[@]}"; do
         if [ -f "$c" ] && [ -r "$c" ]; then
@@ -314,6 +345,7 @@ auto_symlink_scripts() {
     [ -f "$script_dir/get_movie.sh" ] && ln -sf "$script_dir/get_movie.sh" "$bin_dir/get_media.sh" 2>/dev/null || true
     [ -f "$script_dir/initial-import.sh" ] && ln -sf "$script_dir/initial-import.sh" "$bin_dir/import_media.sh" 2>/dev/null || true
     [ -f "$script_dir/jellyfin-docker-setup.sh" ] && ln -sf "$script_dir/jellyfin-docker-setup.sh" "$bin_dir/docker-reinstall.sh" 2>/dev/null || true
+    [ -f "$script_dir/install.sh" ] && ln -sf "$script_dir/install.sh" "$bin_dir/setup.sh" 2>/dev/null || true
 
     if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_UID:-}" ] && [ -n "${TARGET_GID:-}" ]; then
         chown -h "$TARGET_UID:$TARGET_GID" "$bin_dir"/*.sh "$bin_dir/sorter.py" 2>/dev/null || true

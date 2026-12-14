@@ -574,12 +574,20 @@ def is_safe_name_match(media_title: str, candidate_path: str) -> bool:
     return False
 
 
-def query_remote_entries(remote_name: str, timeout: int = 20) -> Tuple[List[RemoteMatch], str]:
+def query_remote_entries(
+    remote_name: str,
+    timeout: int = 20,
+    rclone_config: str = "",
+) -> Tuple[List[RemoteMatch], str]:
     """Query top-level and putflix/ entries on rclone remote using structured lsjson."""
     if not remote_name:
         return [], "No remote configured"
     if not shutil.which("rclone"):
         return [], "rclone not installed"
+
+    rc_env = dict(os.environ)
+    if rclone_config:
+        rc_env["RCLONE_CONFIG"] = rclone_config
 
     entries: List[RemoteMatch] = []
     seen_paths: Set[str] = set()
@@ -593,6 +601,7 @@ def query_remote_entries(remote_name: str, timeout: int = 20) -> Tuple[List[Remo
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env=rc_env,
             )
             if proc.returncode != 0:
                 if subpath == "":
@@ -705,6 +714,7 @@ def build_deletion_plan(
     include_name_fallback: bool = False,
     remote_entries: Optional[Sequence[RemoteMatch]] = None,
     dl_inode_map: Optional[Dict[InodeKey, List[str]]] = None,
+    rclone_config: str = "",
 ) -> DeletionPlan:
     """Build a complete, inode-verified deletion plan with exact freed-byte accounting."""
     if dl_inode_map is None:
@@ -810,7 +820,7 @@ def build_deletion_plan(
         remote_matches = _match_remote_entries(library_targets, remote_entries)
     elif query_remote and remote_name and library_targets:
         remote_checked = True
-        r_entries, remote_error = query_remote_entries(remote_name)
+        r_entries, remote_error = query_remote_entries(remote_name, rclone_config=rclone_config)
         if r_entries:
             remote_matches = _match_remote_entries(library_targets, r_entries)
 
@@ -958,6 +968,7 @@ def execute_deletion_plan(
     dry_run: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
     runner: Optional[Callable[[List[str]], subprocess.CompletedProcess]] = None,
+    rclone_config: str = "",
 ) -> ExecutionResult:
     """Execute a DeletionPlan with strict path-containment guards and accurate accounting."""
     deleted_library: List[str] = []
@@ -1042,7 +1053,12 @@ def execute_deletion_plan(
                 actual_freed += sz
 
     if delete_remote and plan.remote_matches and remote_name:
-        run_cmd = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=60))
+        rc_env = dict(os.environ)
+        if rclone_config:
+            rc_env["RCLONE_CONFIG"] = rclone_config
+        run_cmd = runner or (
+            lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=rc_env)
+        )
         for rmatch in plan.remote_matches:
             try:
                 cmd = build_remote_delete_cmd(remote_name, rmatch)
@@ -1499,6 +1515,7 @@ class DeleteJanitorApp:
                 query_remote=check_remote,
                 include_name_fallback=use_name_fallback,
                 dl_inode_map=self.catalog.downloads_inode_map,
+                rclone_config=self.cfg.rclone_config,
             )
 
         plan, err = run_with_spinner(
@@ -1710,6 +1727,7 @@ class DeleteJanitorApp:
                         jellyfin_url=self.cfg.jellyfin_url,
                         jellyfin_api_key=self.cfg.jellyfin_api_key,
                         dry_run=self.dry_run,
+                        rclone_config=self.cfg.rclone_config,
                     ),
                     t,
                 )
