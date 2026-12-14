@@ -46,6 +46,7 @@ from lib.tui import (
     run_with_spinner,
     truncate_ansi,
 )
+import sorter as reel_sorter
 
 InodeKey = Tuple[int, int]
 
@@ -147,6 +148,7 @@ class MediaItem:
     seasons: List[SeasonItem] = field(default_factory=list)
     is_orphan: bool = False
     parent_folder: str = ""
+    duplicate_library_paths: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -158,6 +160,8 @@ class LibraryCatalog:
     total_movies_size: int
     total_shows_size: int
     total_orphans_size: int
+    library_video_inode_map: Dict[InodeKey, List[str]] = field(default_factory=dict)
+    duplicate_inode_groups: int = 0
 
 
 @dataclass
@@ -181,6 +185,8 @@ class DeletionPlan:
     reclaimable_bytes: int
     remaining_link_warnings: List[str]
     inode_link_summary: Dict[InodeKey, Tuple[int, int, int]]  # inode -> (size, st_nlink, deleted_links)
+    shared_library_paths: List[str] = field(default_factory=list)
+    default_delete_downloads: bool = True
 
 
 @dataclass
@@ -251,10 +257,24 @@ def _extract_ep_num(name: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+def _collect_library_video_inodes(shows_dir: str, movies_dir: str) -> Dict[InodeKey, List[str]]:
+    """Map every video inode across Shows/ and Movies/ to all library file paths."""
+    lib_map: Dict[InodeKey, List[str]] = {}
+    for root_dir in (movies_dir, shows_dir):
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for fpath, st in _walk_files(root_dir):
+            if is_video_file(os.path.basename(fpath)):
+                lib_map.setdefault((st.st_dev, st.st_ino), []).append(fpath)
+    return lib_map
+
+
 def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> LibraryCatalog:
     """Scan Shows, Movies, and Downloads to build a complete inode-aware media catalog."""
     dl_inode_map, dl_videos = build_downloads_inode_map(downloads_dir)
     library_inodes: Set[InodeKey] = set()
+    library_video_inode_map: Dict[InodeKey, List[str]] = {}
+    item_video_inodes: Dict[str, Set[InodeKey]] = {}
 
     movies: List[MediaItem] = []
     shows: List[MediaItem] = []
@@ -302,6 +322,7 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                 except OSError:
                     file_iter = []
 
+            movie_vid_inodes: Set[InodeKey] = set()
             for fpath, st in file_iter:
                 ino: InodeKey = (st.st_dev, st.st_ino)
                 library_inodes.add(ino)
@@ -315,14 +336,18 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                     total_movies_bytes += st.st_size
                 if is_video_file(os.path.basename(fpath)):
                     total_videos += 1
+                    library_video_inode_map.setdefault(ino, []).append(fpath)
+                    movie_vid_inodes.add(ino)
                     if ino in dl_inode_map:
                         hardlinked_videos += 1
                         linked_dls.extend(dl_inode_map[ino])
 
             dedup_dls = sorted(set(linked_dls))
+            mov_id = f"movie:{entry.path}"
+            item_video_inodes[mov_id] = movie_vid_inodes
             movies.append(
                 MediaItem(
-                    id=f"movie:{entry.path}",
+                    id=mov_id,
                     title=entry.name,
                     media_type="movie",
                     path=entry.path,
@@ -348,6 +373,7 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
         for show_entry in show_entries:
             seasons: List[SeasonItem] = []
             show_seen_inodes: Set[InodeKey] = set()
+            show_vid_inodes: Set[InodeKey] = set()
             show_size = 0
             show_files = 0
             show_videos = 0
@@ -401,6 +427,8 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                         fname = os.path.basename(fpath)
                         if is_video_file(fname):
                             show_videos += 1
+                            library_video_inode_map.setdefault(ino, []).append(fpath)
+                            show_vid_inodes.add(ino)
                             ep_dls = sorted(dl_inode_map.get(ino, []))
                             if ep_dls:
                                 show_hardlinked += 1
@@ -451,6 +479,8 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                         total_shows_bytes += st.st_size
                     if is_video_file(child.name):
                         show_videos += 1
+                        library_video_inode_map.setdefault(ino, []).append(child.path)
+                        show_vid_inodes.add(ino)
                         ep_dls = sorted(dl_inode_map.get(ino, []))
                         if ep_dls:
                             show_hardlinked += 1
@@ -487,9 +517,11 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
                 )
 
             seasons.sort(key=lambda s: (s.season_num if s.season_num is not None else 9999, s.title.lower()))
+            sh_id = f"show:{show_entry.path}"
+            item_video_inodes[sh_id] = show_vid_inodes
             shows.append(
                 MediaItem(
-                    id=f"show:{show_entry.path}",
+                    id=sh_id,
                     title=show_entry.name,
                     media_type="show",
                     path=show_entry.path,
@@ -529,6 +561,19 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
             )
     orphans.sort(key=lambda o: o.size, reverse=True)
 
+    duplicate_inode_groups = sum(1 for paths in library_video_inode_map.values() if len(paths) >= 2)
+    for item in (*movies, *shows):
+        inodes_for_item = item_video_inodes.get(item.id, set())
+        dup_dirs: Set[str] = set()
+        real_item = os.path.realpath(item.path)
+        for ino in inodes_for_item:
+            for lp in library_video_inode_map.get(ino, []):
+                real_lp = os.path.realpath(lp)
+                if real_lp == real_item or is_subpath(lp, item.path):
+                    continue
+                dup_dirs.add(os.path.dirname(lp) if os.path.isfile(lp) else lp)
+        item.duplicate_library_paths = sorted(dup_dirs)
+
     return LibraryCatalog(
         movies=movies,
         shows=shows,
@@ -537,6 +582,8 @@ def scan_library(shows_dir: str, movies_dir: str, downloads_dir: str) -> Library
         total_movies_size=total_movies_bytes,
         total_shows_size=total_shows_bytes,
         total_orphans_size=sum(o.size for o in orphans),
+        library_video_inode_map=library_video_inode_map,
+        duplicate_inode_groups=duplicate_inode_groups,
     )
 
 
@@ -728,6 +775,7 @@ def build_deletion_plan(
     remote_entries: Optional[Sequence[RemoteMatch]] = None,
     dl_inode_map: Optional[Dict[InodeKey, List[str]]] = None,
     rclone_config: str = "",
+    library_video_inode_map: Optional[Dict[InodeKey, List[str]]] = None,
 ) -> DeletionPlan:
     """Build a complete, inode-verified deletion plan with exact freed-byte accounting."""
     if dl_inode_map is None:
@@ -818,6 +866,22 @@ def build_deletion_plan(
 
     download_matches = sorted(matched_dl_by_path.values(), key=lambda m: m.path.lower())
 
+    if library_targets and library_video_inode_map is None:
+        library_video_inode_map = _collect_library_video_inodes(shows_dir, movies_dir)
+
+    deleted_real_lib_paths = {os.path.realpath(p) for p, _ in all_library_files}
+    shared_set: Set[str] = set()
+    if library_video_inode_map:
+        for fpath, st in all_library_files:
+            if not is_video_file(os.path.basename(fpath)):
+                continue
+            ino = (st.st_dev, st.st_ino)
+            for lp in library_video_inode_map.get(ino, []):
+                if os.path.realpath(lp) not in deleted_real_lib_paths:
+                    shared_set.add(lp)
+    shared_library_paths = sorted(shared_set)
+    default_delete_downloads = bool(download_matches) and not bool(shared_library_paths)
+
     # 3. Release folder cleanups (when removing matched downloads leaves video-empty dirs)
     release_folder_cleanups = _find_release_folder_cleanups(
         [m.path for m in download_matches],
@@ -888,6 +952,8 @@ def build_deletion_plan(
         reclaimable_bytes=reclaimable_bytes,
         remaining_link_warnings=remaining_warnings,
         inode_link_summary=inode_link_summary,
+        shared_library_paths=shared_library_paths,
+        default_delete_downloads=default_delete_downloads,
     )
 
 
@@ -1204,6 +1270,7 @@ class DeleteJanitorApp:
                 hardlinked_files=show.hardlinked_files,
                 total_video_files=show.total_video_files,
                 seasons=show.seasons,
+                duplicate_library_paths=show.duplicate_library_paths,
             )
         ]
         for s in show.seasons:
@@ -1313,7 +1380,8 @@ class DeleteJanitorApp:
                     t.emerald,
                 )
             )
-            max_show = max(1, height - len(lines) - 5)
+            reserve = 10 if item.duplicate_library_paths else 5
+            max_show = max(1, height - len(lines) - reserve)
             for dp in item.linked_downloads[:max_show]:
                 lines.append(f"  {t.paint('↳', t.cyan)} {t.paint(truncate_ansi(dp, inner_w - 4), t.white)}")
             if len(item.linked_downloads) > max_show:
@@ -1322,6 +1390,15 @@ class DeleteJanitorApp:
             lines.append(t.paint("○ No inode match in downloads/", t.bold, t.muted))
             lines.append(t.paint("  Source download already removed or", t.muted))
             lines.append(t.paint("  located outside downloads directory.", t.muted))
+
+        if item.duplicate_library_paths:
+            lines.append("")
+            lines.append(t.paint("◈ Duplicate hardlink also in library:", t.bold, t.amber))
+            for dup_p in item.duplicate_library_paths[:2]:
+                lines.append(f"  {t.paint('↳', t.amber)} {t.paint(truncate_ansi(dup_p, inner_w - 4), t.white)}")
+            if len(item.duplicate_library_paths) > 2:
+                lines.append(t.paint(f"  ... +{len(item.duplicate_library_paths) - 2} more", t.muted))
+            lines.append(t.paint("  Deleting only this copy auto-protects downloads/.", t.muted))
 
         if item.id in self.selected_items:
             lines.append("")
@@ -1370,9 +1447,13 @@ class DeleteJanitorApp:
                 }
                 tag = tag_map.get(item.media_type, t.paint("ITM", t.white))
                 link_dot = (
-                    t.paint("●", t.emerald)
-                    if (item.linked_downloads or item.is_orphan)
-                    else t.paint("○", t.muted)
+                    t.paint("◈", t.amber)
+                    if item.duplicate_library_paths
+                    else (
+                        t.paint("●", t.emerald)
+                        if (item.linked_downloads or item.is_orphan)
+                        else t.paint("○", t.muted)
+                    )
                 )
                 size_txt = format_bytes(item.size)
                 size_col = pad_ansi(t.paint(size_txt, t.bold if is_cur else "", t.white if is_cur else t.muted), 9, align="right")
@@ -1436,6 +1517,8 @@ class DeleteJanitorApp:
             f"({format_bytes(self.catalog.total_shows_size)})  "
             f"{t.paint('Orphans:', t.muted)} {t.paint(str(len(self.catalog.orphans)), t.bold, t.amber)}"
         )
+        if self.catalog.duplicate_inode_groups > 0:
+            stats_str += f"  {t.paint('Duplicates:', t.muted)} {t.paint(str(self.catalog.duplicate_inode_groups), t.bold, t.amber)}"
         status_line = pad_ansi(f" {disk_str}   {t.paint('│', t.divider)}   {stats_str}", cols)
 
         tabs_data = [
@@ -1483,6 +1566,8 @@ class DeleteJanitorApp:
             ("d", "Delete"),
             ("q", "Quit"),
         ]
+        if self.catalog.duplicate_inode_groups > 0:
+            hints.insert(-1, ("u", "Dedupe"))
         if self.drill_stack:
             hints[2] = ("Esc/←", "Back")
         footer = render_footer(hints, cols, t)
@@ -1529,6 +1614,7 @@ class DeleteJanitorApp:
                 include_name_fallback=use_name_fallback,
                 dl_inode_map=self.catalog.downloads_inode_map,
                 rclone_config=self.cfg.rclone_config,
+                library_video_inode_map=self.catalog.library_video_inode_map,
             )
 
         plan, err = run_with_spinner(
@@ -1543,7 +1629,7 @@ class DeleteJanitorApp:
             return
 
         delete_library = bool(plan.library_targets)
-        delete_downloads = bool(plan.download_matches)
+        delete_downloads = plan.default_delete_downloads
         delete_remote = False
         refresh_jf = bool(self.cfg.jellyfin_api_key and plan.library_targets)
 
@@ -1608,6 +1694,27 @@ class DeleteJanitorApp:
                 lines.append("")
                 for w in warnings[:2]:
                     lines.append(t.paint(f"  ⚠ {truncate_ansi(w, inner_w - 4)}", t.amber))
+
+            if plan.shared_library_paths:
+                first_dup_folder = os.path.basename(os.path.dirname(plan.shared_library_paths[0]))
+                more_s = f" (+{len(plan.shared_library_paths) - 1} more)" if len(plan.shared_library_paths) > 1 else ""
+                lines.append("")
+                lines.append(
+                    t.paint(
+                        truncate_ansi(
+                            f"  ⚠ Surviving library duplicate detected ({first_dup_folder}{more_s})",
+                            inner_w - 2,
+                        ),
+                        t.bold,
+                        t.amber,
+                    )
+                )
+                lines.append(
+                    t.paint(
+                        "    [2] Delete from Downloads auto-unchecked to avoid re-download.",
+                        t.amber,
+                    )
+                )
 
             lines.append("")
             lines.append(t.paint("─" * inner_w, t.divider))
@@ -1678,7 +1785,7 @@ class DeleteJanitorApp:
                     t,
                 )
                 if not err and plan.download_matches:
-                    delete_downloads = True
+                    delete_downloads = plan.default_delete_downloads
             elif key in ("ENTER", "d", "D"):
                 if not (delete_library or delete_downloads or delete_remote):
                     modal_message(screen, "Nothing Selected", ["Enable at least one scope [1-3] to delete."], t, kind="warn")
@@ -1782,6 +1889,96 @@ class DeleteJanitorApp:
                     self._load_catalog(screen)
                 return
 
+    def _run_dedupe_modal(self, screen: TerminalScreen) -> None:
+        t = self.theme
+        preview, err = run_with_spinner(
+            screen,
+            "Scanning Library Duplicates",
+            "Comparing video inodes across Movies/ and Shows/...",
+            lambda: reel_sorter.dedupe_library(cfg=self.cfg, dry_run=True, quiet=True),
+            t,
+        )
+        if err:
+            modal_message(screen, "Dedupe Error", [t.paint(str(err), t.rose)], t, kind="danger")
+            return
+
+        if not preview or preview.get("groups_found", 0) == 0:
+            modal_message(
+                screen,
+                "No Duplicates Found",
+                [t.paint("✓ No duplicate library hardlinks found.", t.bold, t.emerald)],
+                t,
+                kind="ok",
+            )
+            return
+
+        kept = preview.get("kept_files", [])
+        removed = preview.get("removed_files", [])
+        lines: List[str] = [
+            f"Found {preview['groups_found']} duplicate group(s) ({len(removed)} extra hardlink(s)):",
+            "",
+            t.paint("Kept (metadata/oldest):", t.bold, t.emerald),
+        ]
+        for kp in kept[:4]:
+            k_rel = os.path.basename(os.path.dirname(kp)) + "/" + os.path.basename(kp)
+            lines.append(f"  {t.paint('✓', t.emerald)} {truncate_ansi(k_rel, 64)}")
+        if len(kept) > 4:
+            lines.append(t.paint(f"  ... +{len(kept) - 4} more kept", t.muted))
+
+        lines.extend(["", t.paint("Duplicates to remove from library:", t.bold, t.amber)])
+        for rp in removed[:5]:
+            r_rel = os.path.basename(os.path.dirname(rp)) + "/" + os.path.basename(rp)
+            lines.append(f"  {t.paint('-', t.rose)} {truncate_ansi(r_rel, 64)}")
+        if len(removed) > 5:
+            lines.append(t.paint(f"  ... +{len(removed) - 5} more to remove", t.muted))
+
+        lines.extend(
+            [
+                "",
+                t.paint("✓ downloads/ and cloud remote are NEVER modified.", t.bold, t.emerald),
+            ]
+        )
+        ok = modal_confirm(
+            screen,
+            "Deduplicate Library Hardlinks" if not self.dry_run else "Deduplicate Library (Dry-Run)",
+            lines,
+            t,
+            confirm_label="Dry-Run Dedupe" if self.dry_run else "Remove Duplicates",
+            cancel_label="Cancel",
+            danger=not self.dry_run,
+            default_confirm=True,
+        )
+        if not ok:
+            return
+
+        exec_res, run_err = run_with_spinner(
+            screen,
+            "Deduplicating Library" if not self.dry_run else "Running Dedupe Dry-Run",
+            "Removing duplicate library hardlinks safely...",
+            lambda: reel_sorter.dedupe_library(cfg=self.cfg, dry_run=self.dry_run, quiet=True),
+            t,
+        )
+        if run_err:
+            modal_message(screen, "Dedupe Error", [t.paint(str(run_err), t.rose)], t, kind="danger")
+            return
+
+        summary_lines = [
+            t.paint(
+                "Dry-run dedupe complete (no files modified)." if self.dry_run else "Library deduplication complete!",
+                t.bold,
+                t.amber if self.dry_run else t.emerald,
+            ),
+            f"Duplicate groups:      {exec_res.get('groups_found', 0)}",
+            f"Links {'to remove' if self.dry_run else 'removed'}:       {len(exec_res.get('removed_files', []))}",
+            f"Empty folders pruned:  {len(exec_res.get('pruned_dirs', []))}",
+            t.paint("downloads/ untouched.", t.muted),
+        ]
+        modal_message(screen, "Dedupe Summary", summary_lines, t, kind="info" if self.dry_run else "ok")
+        if not self.dry_run:
+            self.selected_items.clear()
+            self.drill_stack.clear()
+            self._load_catalog(screen)
+
     def run(self) -> int:
         if not os.isatty(sys.stdin.fileno()) or not os.isatty(sys.stdout.fileno()):
             cat = scan_library(self.cfg.shows_dir, self.cfg.movies_dir, self.cfg.downloads_dir)
@@ -1873,6 +2070,8 @@ class DeleteJanitorApp:
                     self.sort_idx = (self.sort_idx + 1) % len(self.SORT_MODES)
                 elif key in ("r", "R"):
                     self._load_catalog(screen)
+                elif key in ("u", "U"):
+                    self._run_dedupe_modal(screen)
                 elif key == "SPACE" and items:
                     cur = items[self.list_state.cursor]
                     if cur.id in self.selected_items:

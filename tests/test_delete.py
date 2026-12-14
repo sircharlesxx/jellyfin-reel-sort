@@ -228,6 +228,61 @@ class TestDeleteJanitor(unittest.TestCase):
         self.assertEqual(seen_cmds, [["rclone", "deletefile", "put.io:/Matrix.1999.mkv"]])
         self.assertEqual(res.deleted_remote, ["Matrix.1999.mkv"])
 
+    def test_duplicate_library_hardlink_protects_downloads_by_default(self) -> None:
+        dl_file = _write_sized(os.path.join(self.dl, "V.for.Vendetta.2005.mkv"), 5_000_000)
+        dir_a = os.path.join(self.movies, "V For Vendetta (2005)")
+        dir_b = os.path.join(self.movies, "V for Vendetta (2005)")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        mov_a = os.path.join(dir_a, "V For Vendetta (2005).mkv")
+        mov_b = os.path.join(dir_b, "V for Vendetta (2005).mkv")
+        os.link(dl_file, mov_a)
+        os.link(dl_file, mov_b)
+
+        cat = scan_library(self.shows, self.movies, self.dl)
+        self.assertEqual(cat.duplicate_inode_groups, 1)
+        self.assertEqual(len(cat.movies), 2)
+        self.assertTrue(all(m.duplicate_library_paths for m in cat.movies))
+
+        # Deleting ONLY one duplicate copy must auto-protect downloads/
+        item_b = next(m for m in cat.movies if m.path == dir_b)
+        plan_single = build_deletion_plan(
+            [item_b],
+            self.shows,
+            self.movies,
+            self.dl,
+            library_video_inode_map=cat.library_video_inode_map,
+        )
+        self.assertEqual(plan_single.shared_library_paths, [mov_a])
+        self.assertFalse(plan_single.default_delete_downloads)
+
+        execute_deletion_plan(
+            plan_single,
+            self.shows,
+            self.movies,
+            self.dl,
+            delete_library=True,
+            delete_downloads=plan_single.default_delete_downloads,
+            refresh_jf=False,
+        )
+        self.assertFalse(os.path.exists(dir_b))
+        self.assertTrue(os.path.isfile(mov_a))
+        self.assertTrue(os.path.isfile(dl_file))
+
+        # Selecting BOTH copies leaves zero surviving library copies -> downloads auto-enabled
+        os.makedirs(dir_b, exist_ok=True)
+        os.link(dl_file, mov_b)
+        cat2 = scan_library(self.shows, self.movies, self.dl)
+        plan_both = build_deletion_plan(
+            cat2.movies,
+            self.shows,
+            self.movies,
+            self.dl,
+            library_video_inode_map=cat2.library_video_inode_map,
+        )
+        self.assertEqual(plan_both.shared_library_paths, [])
+        self.assertTrue(plan_both.default_delete_downloads)
+
 
 if __name__ == "__main__":
     unittest.main()
