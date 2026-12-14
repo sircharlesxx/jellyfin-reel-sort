@@ -819,6 +819,8 @@ _SCRIPT_NAMES_TO_SCAN = (
     "reel-sort.sh",
     "install.sh",
     "setup.sh",
+    "update.sh",
+    "reel-update.sh",
 )
 
 
@@ -833,12 +835,14 @@ def _canonical_script_map(script_dir: str) -> Dict[str, str]:
         "jellyfin-docker-setup.sh",
         "reel-sort.sh",
         "install.sh",
+        "update.sh",
     )
     aliases = (
         ("get_media.sh", "get_movie.sh"),
         ("import_media.sh", "initial-import.sh"),
         ("docker-reinstall.sh", "jellyfin-docker-setup.sh"),
         ("setup.sh", "install.sh"),
+        ("reel-update.sh", "update.sh"),
     )
     mapping = {s: os.path.join(script_dir, s) for s in canonical}
     for alias_s, target_s in aliases:
@@ -899,7 +903,7 @@ def detect_existing_symlinks(
                     raw_tgt = os.readlink(lp)
                 except OSError:
                     raw_tgt = ""
-                if name in ("install.sh", "setup.sh") and real_bdir != primary_bin:
+                if name in ("install.sh", "setup.sh", "update.sh") and real_bdir != primary_bin:
                     if "jellyfin-reel-sort" not in raw_tgt.lower() and not (os.path.isfile(lp) and is_reel_sort_script(lp)):
                         continue
                 seen_paths.add(lp)
@@ -1117,7 +1121,7 @@ def cleanup_stale_installations(
             if is_link:
                 if os.path.realpath(cand) == os.path.realpath(repo_src):
                     continue
-                if name in ("install.sh", "setup.sh"):
+                if name in ("install.sh", "setup.sh", "update.sh"):
                     try:
                         raw_link = os.readlink(cand).lower()
                     except OSError:
@@ -1166,6 +1170,7 @@ def cleanup_stale_installations(
                 "jellyfin-docker-setup.sh",
                 "docker-reinstall.sh",
                 "reel-sort.sh",
+                "reel-update.sh",
             )
             for name in cli_core:
                 repo_src = all_targets.get(name, "")

@@ -117,8 +117,20 @@ self_update_repo() {
         git -c safe.directory="$repo_dir" -C "$repo_dir" checkout -- "${modified_files[@]}"
     fi
 
+    local before_sha after_sha after_msg
+    before_sha="$(git -c safe.directory="$repo_dir" -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || true)"
+
     echo "[+] Pulling latest updates (git pull --ff-only)..."
     git -c safe.directory="$repo_dir" -C "$repo_dir" pull --ff-only
+
+    after_sha="$(git -c safe.directory="$repo_dir" -C "$repo_dir" rev-parse --short HEAD 2>/dev/null || true)"
+    after_msg="$(git -c safe.directory="$repo_dir" -C "$repo_dir" log -n 1 --pretty='%s' 2>/dev/null || true)"
+    chmod +x "$repo_dir"/*.sh "$repo_dir/sorter.py" 2>/dev/null || true
+    if [ -n "$before_sha" ] && [ -n "$after_sha" ] && [ "$before_sha" != "$after_sha" ]; then
+        echo "[+] Updated: ${before_sha} -> ${after_sha} (${after_msg})"
+    elif [ -n "$after_sha" ]; then
+        echo "[+] Already up to date (${after_sha}: ${after_msg})."
+    fi
 }
 
 if [ "$DO_UPDATE" -eq 1 ]; then

@@ -177,6 +177,7 @@ _INSTALL_SCRIPTS = (
     "jellyfin-docker-setup.sh",
     "reel-sort.sh",
     "install.sh",
+    "update.sh",
 )
 
 _INSTALL_ALIASES = (
@@ -184,6 +185,7 @@ _INSTALL_ALIASES = (
     ("initial-import.sh", "import_media.sh"),
     ("jellyfin-docker-setup.sh", "docker-reinstall.sh"),
     ("install.sh", "setup.sh"),
+    ("update.sh", "reel-update.sh"),
 )
 
 

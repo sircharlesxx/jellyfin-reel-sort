@@ -25,12 +25,15 @@ Usage: $(basename "$0") [OPTIONS]
 Launch the unified Jellyfin Reel Sort control dashboard TUI.
 
 Options:
-  --dry-run      Pass --dry-run to launched cleanup/import/sync tools
-  --no-color     Disable ANSI color output
-  -h, --help     Show this help message
+  --update, update   Back up local edits, pull latest updates, & refresh PATH links
+  --dry-run          Pass --dry-run to launched cleanup/import/sync tools
+  --no-color         Disable ANSI color output
+  -h, --help         Show this help message
 EOF
 }
 
+DO_UPDATE=0
+UPDATE_ARGS=(--update)
 TUI_ARGS=()
 for arg in "${ORIG_ARGS[@]}"; do
     case "$arg" in
@@ -38,11 +41,22 @@ for arg in "${ORIG_ARGS[@]}"; do
             show_help
             exit 0
             ;;
+        --update|update)
+            DO_UPDATE=1
+            ;;
+        --no-color)
+            UPDATE_ARGS+=("--no-color")
+            TUI_ARGS+=("$arg")
+            ;;
         *)
             TUI_ARGS+=("$arg")
             ;;
     esac
 done
+
+if [ "$DO_UPDATE" -eq 1 ]; then
+    exec "$SCRIPT_DIR/install.sh" "${UPDATE_ARGS[@]}"
+fi
 
 detect_target_user "$SCRIPT_DIR"
 load_reel_config "$SCRIPT_DIR"

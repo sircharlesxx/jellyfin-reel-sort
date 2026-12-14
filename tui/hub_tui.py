@@ -159,6 +159,7 @@ class HubDashboardApp:
         ("logs", "View Sync Logs", "Inspect recent putsync & rclone transfer logs"),
         ("docker", "Docker Jellyfin Setup", "Deploy or repair Jellyfin container + VAAPI"),
         ("install", "Setup & Configuration Wizard", "Edit paths, remote, subtitles & API settings"),
+        ("update", "Update Jellyfin Reel Sort", "Back up local edits, git pull latest & refresh PATH links"),
         ("quit", "Quit", "Exit Jellyfin Reel Sort dashboard"),
     )
 
@@ -212,6 +213,7 @@ class HubDashboardApp:
             "sync": [os.path.join(SCRIPT_DIR, "putsync.sh")] + (["--dry-run"] if self.dry_run else []),
             "docker": [os.path.join(SCRIPT_DIR, "jellyfin-docker-setup.sh")],
             "install": [os.path.join(SCRIPT_DIR, "install.sh")],
+            "update": [os.path.join(SCRIPT_DIR, "install.sh"), "--update"],
         }
         cmd = cmd_map.get(action_key)
         if not cmd:
@@ -219,7 +221,7 @@ class HubDashboardApp:
 
         with screen.suspend():
             subprocess.run(cmd, check=False)
-            if action_key == "sync":
+            if action_key in ("sync", "update"):
                 input("\nPress Enter to return to dashboard...")
 
         # Reload config in case install/docker setup updated it
@@ -348,7 +350,7 @@ class HubDashboardApp:
                     body = self._render_menu_panel(cols, menu_h) + self._render_status_panel(cols, stat_h)
 
                 footer = render_footer(
-                    [("↑↓", "Navigate"), ("1-8", "Quick Launch"), ("Enter", "Open"), ("r", "Refresh"), ("q", "Quit")],
+                    [("↑↓", "Navigate"), ("1-9", "Quick Launch"), ("Enter", "Open"), ("r", "Refresh"), ("q", "Quit")],
                     cols,
                     t,
                 )

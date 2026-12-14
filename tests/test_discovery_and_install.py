@@ -387,9 +387,11 @@ class TestDiscoveryAndInstall(unittest.TestCase):
 
         self.assertTrue(os.path.islink(os.path.join(sys_bin, "delete.sh")))
         self.assertTrue(os.path.islink(os.path.join(sys_bin, "reel-sort.sh")))
+        self.assertTrue(os.path.islink(os.path.join(sys_bin, "reel-update.sh")))
         self.assertTrue(os.path.islink(os.path.join(sys_bin, "putsync.sh")))
         self.assertFalse(os.path.lexists(os.path.join(sys_bin, "install.sh")))
         self.assertFalse(os.path.lexists(os.path.join(sys_bin, "setup.sh")))
+        self.assertFalse(os.path.lexists(os.path.join(sys_bin, "update.sh")))
 
     def test_git_inspect_and_backup_update(self) -> None:
         if not shutil.which("git"):
@@ -486,6 +488,19 @@ class TestDiscoveryAndInstall(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
         out2 = dict(line.split("=", 1) for line in proc2.stdout.strip().splitlines() if "=" in line)
         self.assertEqual(out2.get("MED"), "/tmp/explicit_override")
+
+    def test_update_sh_and_reel_sort_update_help(self) -> None:
+        update_sh = os.path.join(REPO_ROOT, "update.sh")
+        reel_sort_sh = os.path.join(REPO_ROOT, "reel-sort.sh")
+
+        proc_upd = subprocess.run([update_sh, "--help"], capture_output=True, text=True)
+        self.assertEqual(proc_upd.returncode, 0, msg=proc_upd.stderr)
+        self.assertIn("--cleanup", proc_upd.stdout)
+        self.assertIn("git pull", proc_upd.stdout)
+
+        proc_hub = subprocess.run([reel_sort_sh, "--help"], capture_output=True, text=True)
+        self.assertEqual(proc_hub.returncode, 0, msg=proc_hub.stderr)
+        self.assertIn("--update", proc_hub.stdout)
 
 
 if __name__ == "__main__":

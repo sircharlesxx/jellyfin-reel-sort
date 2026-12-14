@@ -397,7 +397,8 @@ auto_symlink_scripts() {
 
     local -a scripts=(
         "putsync.sh" "get_movie.sh" "sorter.py" "delete.sh"
-        "initial-import.sh" "jellyfin-docker-setup.sh" "reel-sort.sh" "install.sh"
+        "initial-import.sh" "jellyfin-docker-setup.sh" "reel-sort.sh"
+        "install.sh" "update.sh"
     )
     local s src dst real_src
     for s in "${scripts[@]}"; do
@@ -415,6 +416,7 @@ auto_symlink_scripts() {
     [ -f "$script_dir/initial-import.sh" ] && ln -sf "$script_dir/initial-import.sh" "$bin_dir/import_media.sh" 2>/dev/null || true
     [ -f "$script_dir/jellyfin-docker-setup.sh" ] && ln -sf "$script_dir/jellyfin-docker-setup.sh" "$bin_dir/docker-reinstall.sh" 2>/dev/null || true
     [ -f "$script_dir/install.sh" ] && ln -sf "$script_dir/install.sh" "$bin_dir/setup.sh" 2>/dev/null || true
+    [ -f "$script_dir/update.sh" ] && ln -sf "$script_dir/update.sh" "$bin_dir/reel-update.sh" 2>/dev/null || true
 
     if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_UID:-}" ] && [ -n "${TARGET_GID:-}" ]; then
         chown -h "$TARGET_UID:$TARGET_GID" "$bin_dir"/*.sh "$bin_dir/sorter.py" 2>/dev/null || true
@@ -434,6 +436,7 @@ auto_symlink_scripts() {
         "import_media.sh:initial-import.sh"
         "docker-reinstall.sh:jellyfin-docker-setup.sh"
         "setup.sh:install.sh"
+        "reel-update.sh:update.sh"
     )
     local -a candidate_extra_dirs=()
     local -A seen_extra_dirs=()
@@ -465,7 +468,7 @@ auto_symlink_scripts() {
             real_src="$(resolve_real_path "$src")"
             if [ -L "$cand" ]; then
                 if [ "$(resolve_real_path "$cand")" != "$real_src" ]; then
-                    if [ "$name" = "install.sh" ] || [ "$name" = "setup.sh" ]; then
+                    if [ "$name" = "install.sh" ] || [ "$name" = "setup.sh" ] || [ "$name" = "update.sh" ]; then
                         raw_tgt="$(readlink "$cand" 2>/dev/null || true)"
                         if ! printf '%s' "$raw_tgt" | grep -qi 'jellyfin-reel-sort' && \
                            ! grep -qiE 'jellyfin[-_ ]reel[-_ ]sort|media cleanup tool|magic janitor|putsync\.sh' "$cand" 2>/dev/null; then

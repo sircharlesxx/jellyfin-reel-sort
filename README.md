@@ -81,7 +81,8 @@ Once installed, these easy commands are available to use from anywhere on your s
 
 | Command | What it does |
 | :--- | :--- |
-| 🎛️ `reel-sort.sh` | **The Control Dashboard:** Modern TUI hub with live Jellyfin/disk status, logs, and launcher for every tool! |
+| 🎛️ `reel-sort.sh` | **The Control Dashboard:** Modern TUI hub with live Jellyfin/disk status, logs, built-in updater, and launcher for every tool! Supports `--update` from anywhere. |
+| 🔄 `reel-update.sh` (`update.sh`) | **The 1-Command Updater:** Backs up local edits, runs `git pull --ff-only`, and refreshes `PATH` symlinks from any directory. |
 | ⚡ `putsync.sh` | **The Auto-Sync:** Checks the cloud, downloads new stuff, sorts it, and tells Jellyfin. Supports `--skip-warmup`, `--dry-run`, `--status`. |
 | 🎯 `get_movie.sh` | **The Quick Grab:** Interactive TUI to browse/search your cloud remote, queue multiple files, pick stream concurrency, and download now. |
 | 📦 `initial-import.sh` | **The Organizer:** Guided TUI wizard to sort & hardlink existing downloads into Jellyfin (`--fast`, `--with-subs`, `--dry-run`, `--yes`). |
@@ -118,11 +119,15 @@ The interactive setup wizard automatically:
 
 ### Updating an Existing Install
 
-**Already on the modern TUI release:**
+**Already on the modern TUI release (run from anywhere):**
 
 ```bash
-cd /path/to/jellyfin-reel-sort && ./install.sh --update && hash -r
+reel-sort.sh --update && hash -r
+# or:
+reel-update.sh && hash -r
 ```
+
+*(You can also select **Update Jellyfin Reel Sort** right inside the `reel-sort.sh` dashboard!)*
 
 **Upgrading from an older / legacy version (first-time upgrade):**
 
